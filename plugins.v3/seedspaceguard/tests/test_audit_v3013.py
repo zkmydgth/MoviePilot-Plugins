@@ -397,7 +397,7 @@ class TestInvisiblePathNotReaped(_Base):
         )
 
     def test_missing_content_and_save_dir_kept(self):
-        missing_root = os.path.join(self.base, "unmounted")
+        missing_root = os.path.join(self.base, "vol_gone", "unmounted")
         content = os.path.join(missing_root, "Gone")
         DownloadHistoryOper.add_seed(
             "H_INVISIBLE", [os.path.join(missing_root, "Gone", "a.mkv")]

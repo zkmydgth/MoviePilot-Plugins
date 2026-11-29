@@ -122,6 +122,8 @@ SITE_DELETED_PATTERNS: tuple = (
     "not registered",
     "unregistered",
     "torrent not found",
+    # Transmission / 部分站点对「种子已被删除」的标准措辞（v3.6.2 补）
+    "torrent not exists",
     "no such torrent",
     "torrent has been deleted",
     "torrent deleted by",
@@ -2684,10 +2686,11 @@ class SeedSpaceGuard(_PluginBase):
         """
         用廉价检查先排除「显然还活着」的种子，避免逐个向下载器取文件清单。
 
-        只做两种**安全**的排除：
+        只做三种**安全**的排除：
 
         - 内容路径是个仍存在的文件 → 单文件种子一定活着
-        - 内容路径与保存目录都不可见 → 无从判定，按活着处理
+        - 内容路径、保存目录及其上一级都不可见 → 无从判定，按活着处理
+        - 保存目录的上一级可见 → 目录确实被删，放行做完整判定（v3.6.2）
 
         刻意不看「内容目录里有没有文件」：一个目录下可能同时存放多个种子，
         目录里还有兄弟种子的文件时，本种子自己的文件可能已经删光——这正是
@@ -2702,7 +2705,33 @@ class SeedSpaceGuard(_PluginBase):
         base = str(cand.get("dl_dir") or "").strip()
         if not base and path:
             base = os.path.dirname(os.path.normpath(path))
-        return bool(base and os.path.isdir(base))
+        if not base:
+            return False
+        if os.path.isdir(base):
+            return True
+        # v3.6.2：保存目录本身不存在、但它的上一级可见，说明挂载点正常、
+        # 只是该种子目录已被整体删除——这正是「找不到源文件」的典型形态，
+        # 必须放行给完整判定；只有整条路径链都不可见（卷未挂载 / 路径映射
+        # 不一致）才继续按「仍活着」保守保留。
+        return self._parent_visible(base)
+
+    @staticmethod
+    def _parent_visible(path: str) -> bool:
+        """
+        判断路径的上一级目录是否可见。
+
+        用于区分两种「路径不存在」：目录被整体删除（上一级仍在，说明挂载
+        点正常）与路径映射 / 卷挂载不可见（整条链都不存在）。只有前者才
+        允许继续做空壳判定。
+
+        :param path: 待判断的目录路径
+        :return: 上一级存在且不是自身时返回 True；空串 / 根路径返回 False
+        """
+        base = str(path or "").strip()
+        if not base:
+            return False
+        parent = os.path.dirname(os.path.normpath(base))
+        return bool(parent and parent != base and os.path.isdir(parent))
 
     def _reap_orphan_seeds(self, dry_run: bool,
                            space_tight: bool = True) -> Dict[str, Any]:
@@ -3573,6 +3602,10 @@ class SeedSpaceGuard(_PluginBase):
             if not base:
                 base = os.path.dirname(os.path.normpath(content_path))
             if base and os.path.isdir(base):
+                return True
+            # v3.6.2：保存目录整体消失、但其上一级可见，说明不是「看不见」
+            # 而是「确实被删」——否则这类空壳会因 dl_dir 不存在被永久保留。
+            if base and self._parent_visible(base):
                 return True
         # 完全没有任何可见证据：无从判定，保守保留种子
         return False
