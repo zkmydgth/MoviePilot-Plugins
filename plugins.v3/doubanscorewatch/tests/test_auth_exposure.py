@@ -30,11 +30,21 @@ class TestAuthAndTokenExposure(unittest.TestCase):
         self.plugin = DoubanScoreWatch()
         self.plugin.init_plugin({"enabled": True})
 
-    def test_check_now_uses_bear_auth(self) -> None:
-        """「立即检查」按钮背后的路由必须声明 Bearer 鉴权。"""
+    def test_all_routes_use_bear_auth(self) -> None:
+        """所有面向前端按钮的路由都必须声明 Bearer 鉴权。"""
         routes = {item["path"]: item for item in self.plugin.get_api()}
-        self.assertIn("/check_now", routes)
-        self.assertEqual(routes["/check_now"].get("auth"), "bear")
+        expected = {
+            "/check_now",
+            "/retry",
+            "/ignore",
+            "/restore",
+            "/bind",
+            "/unbind",
+            "/test",
+        }
+        self.assertEqual(expected, set(routes))
+        missing = sorted(path for path, item in routes.items() if item.get("auth") != "bear")
+        self.assertEqual([], missing, f"以下路由未声明 auth=bear：{missing}")
 
     def test_page_has_no_apikey(self) -> None:
         """页面 JSON 里不得出现 apikey，也不得出现真实 API Token。"""

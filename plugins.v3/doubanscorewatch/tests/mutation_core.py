@@ -210,6 +210,17 @@ MUTATIONS = [
         '                                "params": {"apikey": "leak-test"},',
         "tests/test_auth_exposure.py::TestAuthAndTokenExposure::test_page_has_no_apikey",
     ),
+    (
+        "重匹配按钮丢掉 Bearer 鉴权",
+        '                "path": "/retry",\n'
+        '                "endpoint": self.api_retry,\n'
+        '                "methods": ["GET"],\n'
+        '                "auth": "bear",\n',
+        '                "path": "/retry",\n'
+        '                "endpoint": self.api_retry,\n'
+        '                "methods": ["GET"],\n',
+        "tests/test_auth_exposure.py::TestAuthAndTokenExposure::test_all_routes_use_bear_auth",
+    ),
 ]
 
 

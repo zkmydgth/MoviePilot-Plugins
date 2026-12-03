@@ -138,6 +138,10 @@ class DoubanScoreWatch(_PluginBase):
 
     def get_api(self) -> List[Dict[str, Any]]:
         """返回插件 API 列表。"""
+        # 全部路由都面向前端详情页按钮，必须显式声明 auth="bear"：未声明时 MP 按默认
+        # apikey 校验且只从 query / 请求头取 key，前端点按钮只会拿到 401 → 前端清会话
+        # 跳登录页。verify_token 同时接受 JWT、X-API-KEY 与 ?apikey=，带 API Token
+        # 的直连脚本不受影响。
         return [
             {
                 "path": "/check_now",
@@ -151,6 +155,7 @@ class DoubanScoreWatch(_PluginBase):
                 "path": "/retry",
                 "endpoint": self.api_retry,
                 "methods": ["GET"],
+                "auth": "bear",
                 "summary": "重新匹配豆瓣条目",
                 "description": "清空该媒体的候选与绑定结果，下一轮重新匹配",
             },
@@ -158,6 +163,7 @@ class DoubanScoreWatch(_PluginBase):
                 "path": "/ignore",
                 "endpoint": self.api_ignore,
                 "methods": ["GET"],
+                "auth": "bear",
                 "summary": "忽略该媒体",
                 "description": "停止追踪指定媒体，不再检查与通知",
             },
@@ -165,6 +171,7 @@ class DoubanScoreWatch(_PluginBase):
                 "path": "/restore",
                 "endpoint": self.api_restore,
                 "methods": ["GET"],
+                "auth": "bear",
                 "summary": "恢复追踪该媒体",
                 "description": "把已忽略的媒体恢复为待开分状态",
             },
@@ -172,6 +179,7 @@ class DoubanScoreWatch(_PluginBase):
                 "path": "/bind",
                 "endpoint": self.api_bind,
                 "methods": ["GET"],
+                "auth": "bear",
                 "summary": "手动绑定豆瓣条目",
                 "description": "把指定媒体绑定到给定的豆瓣 ID，并立即检查一次",
             },
@@ -179,6 +187,7 @@ class DoubanScoreWatch(_PluginBase):
                 "path": "/unbind",
                 "endpoint": self.api_unbind,
                 "methods": ["GET"],
+                "auth": "bear",
                 "summary": "解除豆瓣条目绑定",
                 "description": "删除该媒体下指定豆瓣条目的绑定",
             },
@@ -186,6 +195,7 @@ class DoubanScoreWatch(_PluginBase):
                 "path": "/test",
                 "endpoint": self.api_test,
                 "methods": ["GET"],
+                "auth": "bear",
                 "summary": "测试豆瓣接口",
                 "description": "按豆瓣 ID 读取一次评分，验证接口与 Cookie 是否可用",
             },
