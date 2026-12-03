@@ -180,6 +180,88 @@ class DoubanScoreWatchTestCase(unittest.TestCase):
         self.assertEqual(result["candidates"], [])
         self.assertIn("没有第2季", result["reason"])
 
+    def test_season_marker_recognizes_tail_number(self):
+        """豆瓣「剧名+数字」命名应识别为季号，「年番N」不算。"""
+        from matcher import season_marker
+
+        self.assertEqual(season_marker("好搭档2"), 2)
+        self.assertEqual(season_marker("好搭档 2"), 2)
+        self.assertEqual(season_marker("好搭档 第二季"), 2)
+        self.assertIsNone(season_marker("好搭档"))
+        self.assertIsNone(season_marker("好搭档 2028"))
+        self.assertIsNone(season_marker("仙逆 年番1"))
+
+    def test_select_binds_tail_number_season(self):
+        """订阅 S2 时应命中豆瓣「好搭档2」，而不是无季标记的第一季条目。"""
+        result = select_candidates(
+            [
+                {"douban_id": "36715969", "title": "好搭档", "year": "2024"},
+                {"douban_id": "37172392", "title": "好搭档2", "year": "2026"},
+                {"douban_id": "38523071", "title": "好搭档", "year": "2028"},
+            ],
+            "好搭档",
+            "2024",
+            2,
+        )
+        self.assertIsNotNone(result["auto"])
+        self.assertEqual(result["auto"]["douban_id"], "37172392")
+
+    def test_resolve_prefers_tail_number_season_over_episode_slot(self):
+        """TMDB 按季拆分时，第 4 集不应被累计集数落到第一季条目。"""
+        entry = self._entry(
+            key="themoviedb:243761",
+            title="好搭档",
+            year="2024",
+            seasons=[2],
+            total_episode=16,
+            lack_episode=12,
+        )
+        candidates = [
+            {"douban_id": "36715969", "title": "好搭档", "year": "2024"},
+            {"douban_id": "37172392", "title": "好搭档2", "year": "2026"},
+            {"douban_id": "38523071", "title": "好搭档", "year": "2028"},
+        ]
+        episodes = {"36715969": 16, "37172392": 16, "38523071": 24}
+
+        class FakeClient:
+            """按 ID 返回集数的客户端替身。"""
+
+            def detail(self, douban_id, media_type):
+                """返回集数。"""
+                del media_type
+                return {"episodes": episodes[douban_id]}
+
+        auto, _pool, note = self.plugin._resolve_candidates(entry, candidates, FakeClient(), 2)
+        self.assertIsNotNone(auto)
+        self.assertEqual(auto["douban_id"], "37172392")
+        self.assertIn("第2季命中", note)
+
+    def test_later_season_ignores_episode_slot(self):
+        """订阅第 2 季且豆瓣无季标记时，不用季内集号做累计落位。"""
+        entry = self._entry(
+            title="好搭档",
+            year="2024",
+            seasons=[2],
+            total_episode=16,
+            lack_episode=12,
+        )
+        candidates = [
+            {"douban_id": "1", "title": "好搭档", "year": "2024"},
+            {"douban_id": "2", "title": "好搭档 续篇", "year": "2026"},
+        ]
+        episodes = {"1": 16, "2": 16}
+
+        class FakeClient:
+            """按 ID 返回集数的客户端替身。"""
+
+            def detail(self, douban_id, media_type):
+                """返回集数。"""
+                del media_type
+                return {"episodes": episodes[douban_id]}
+
+        auto, _pool, _note = self.plugin._resolve_candidates(entry, candidates, FakeClient(), 2)
+        self.assertNotEqual((auto or {}).get("douban_id"), "1")
+
     def test_migration_drops_wrong_season_binding(self):
         """迁移会解绑单季订阅里绑错的其它季。"""
         entry = self._entry(

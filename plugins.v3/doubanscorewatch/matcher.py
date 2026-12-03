@@ -13,8 +13,13 @@ from typing import Any, Dict, List, Optional
 _TITLE_NOISE = re.compile(r"[\s\-·:：,，.。!！?？'\"“”‘’()（）\[\]【】/、_\u200b-\u200f\ufeff]+")
 #: 标题尾部的季标记，例如「第二季」「第2季」「Season 2」
 _SEASON_SUFFIX = re.compile(r"(第[一二三四五六七八九十0-9]+季|season\s*\d+|s\d{1,2})$", re.IGNORECASE)
-#: 标题中的季标记，兼容「第X季 / 第X部 / Season X」
-_SEASON_MARKER = re.compile(r"第([一二三四五六七八九十零〇两0-9]+)[季部]|season\s*(\d+)", re.IGNORECASE)
+#: 标题尾部紧跟标题的纯数字季号，例如「好搭档2」「好搭档 2」；排除「年番N」这类按集数拆分的命名
+_TAIL_SEASON = r"(?<!年番)(?<!第)(?<=[\u4e00-\u9fff])\s*(\d{1,2})$"
+#: 标题中的季标记，兼容「第X季 / 第X部 / Season X / S02 / 剧名2」
+_SEASON_MARKER = re.compile(
+    rf"第([一二三四五六七八九十零〇两0-9]+)[季部]|season\s*(\d+)|(?<![a-z])s(\d{{1,2}})$|{_TAIL_SEASON}",
+    re.IGNORECASE,
+)
 #: 中文数字字符表
 _CN_DIGITS = {
     "零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
@@ -50,13 +55,16 @@ def season_marker(title: Any) -> Optional[int]:
     """
     从豆瓣条目标题中解析季号。
 
+    除「第X季 / Season X / S02」外，也识别豆瓣常见的「剧名+数字」命名（如「好搭档2」）；
+    但「年番1 / 年番2」这类按集数拆分的命名不算季号。
+
     :param title: 条目标题，例如「现在就出发 第四季」
     :return: 季号；标题不含季标记时返回 None
     """
     match = _SEASON_MARKER.search(str(title or ""))
     if not match:
         return None
-    return _cn_to_int(match.group(1) or match.group(2) or "")
+    return _cn_to_int(match.group(1) or match.group(2) or match.group(3) or match.group(4) or "")
 
 
 def episode_slot(candidates: List[Dict[str, Any]], current_episode: int) -> Optional[Dict[str, Any]]:

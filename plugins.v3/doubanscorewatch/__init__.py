@@ -27,6 +27,7 @@ from .matcher import (
     parse_ai_bindings,
     season_marker,
     select_candidates,
+    title_related,
 )
 from .version import VERSION
 
@@ -1389,6 +1390,7 @@ class DoubanScoreWatch(_PluginBase):
         """
         if not candidates:
             return None, [], "豆瓣未搜到条目"
+        candidates = self._narrow_by_season_year(entry, candidates, wanted_season)
         current_episode = self._current_episode(entry)
         # 没有集数信息时退回纯标题/年份匹配
         if not current_episode:
@@ -1407,20 +1409,63 @@ class DoubanScoreWatch(_PluginBase):
                     return same[0], [], f"第{wanted_season}季命中（{episodes or '集数未知'}集）"
             if len(same) > 1:
                 return None, same[:5], f"豆瓣有多个第{wanted_season}季候选"
-        hit = episode_slot(enriched, current_episode)
-        if hit:
-            return (
-                hit,
-                [],
-                f"按集数区间匹配：第 {hit.get('episode_start')}-{hit.get('episode_end')} 集 → "
-                f"{hit.get('title')}（当前第 {current_episode} 集）",
-            )
+        # 累计集数落位只对首季或未知季成立：订阅第 N 季时 current_episode 是季内集号，
+        # 从第 1 集开始累加会把它落进第一季条目
+        if not wanted_season or wanted_season <= 1:
+            hit = episode_slot(enriched, current_episode)
+            if hit:
+                return (
+                    hit,
+                    [],
+                    f"按集数区间匹配：第 {hit.get('episode_start')}-{hit.get('episode_end')} 集 → "
+                    f"{hit.get('title')}（当前第 {current_episode} 集）",
+                )
         result = select_candidates(
             enriched, str(entry.get("title") or ""), entry.get("year"), wanted_season
         )
         if result.get("auto"):
             return result.get("auto"), [], str(result.get("reason") or "")
         return None, (result.get("candidates") or enriched)[:5], str(result.get("reason") or "")
+
+    def _narrow_by_season_year(
+        self,
+        entry: Dict[str, Any],
+        candidates: List[Dict[str, Any]],
+        wanted_season: Optional[int],
+    ) -> List[Dict[str, Any]]:
+        """
+        单季订阅第 2 季及以后时，排除明显属于前几季的同名条目。
+
+        订阅里的 year 是整剧首播年，而豆瓣条目年份是该条目首播年。同一基名下
+        存在多条候选时，早于「整剧首播年 + 季号 - 1」的条目基本是前几季，
+        保留它们会让「标题完全一致 + 年份接近」的旧季条目被误判为唯一命中。
+
+        :param entry: 追踪条目
+        :param candidates: 豆瓣候选
+        :param wanted_season: 单季订阅的季号
+        :return: 收窄后的候选；无法判断或收窄后为空时返回原候选
+        """
+        if not wanted_season or wanted_season < 2 or len(candidates) < 2:
+            return candidates
+        try:
+            base_year = int(str(entry.get("year") or "").strip())
+        except (TypeError, ValueError):
+            return candidates
+        title = entry.get("title")
+        siblings = [item for item in candidates if title_related(item.get("title"), title)]
+        if len(siblings) < 2:
+            return candidates
+        floor = base_year + wanted_season - 1
+        kept: List[Dict[str, Any]] = []
+        for item in candidates:
+            try:
+                year = int(str(item.get("year") or "").strip())
+            except (TypeError, ValueError):
+                kept.append(item)
+                continue
+            if year >= floor:
+                kept.append(item)
+        return kept or candidates
 
     def _current_episode(self, entry: Dict[str, Any]) -> int:
         """
