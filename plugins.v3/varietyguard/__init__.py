@@ -51,7 +51,6 @@
 """
 
 import dataclasses
-import json
 import re
 import threading
 import time
@@ -685,7 +684,7 @@ class VarietyGuard(_PluginBase):
 
     # ==================== 核心过滤逻辑 ====================
 
-    def _filter_candidates(self, kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    def _filter_candidates(self, kwargs: Dict[str, Any]) -> Dict[str, Any]:  # noqa: C901
         """按配置从本轮整理候选里摘掉非正片文件；异常一律放行原候选。
 
         宿主可能在一次调用里给出整包候选（目录整理），也可能逐文件调用（下载器
@@ -709,6 +708,7 @@ class VarietyGuard(_PluginBase):
         title = self._media_title(mediainfo)
         kept: List[Any] = []
         skipped: List[Tuple[str, str]] = []
+        skipped_items: List[Any] = []
         kept_numbered: List[str] = []
         for entry in file_items:
             item = entry[0] if isinstance(entry, tuple) else entry
@@ -719,6 +719,7 @@ class VarietyGuard(_PluginBase):
             action, keyword = self._decide(text)
             if action == ACTION_SKIP:
                 skipped.append((text, keyword))
+                skipped_items.append(item)
             else:
                 kept.append(entry)
                 if action == ACTION_KEEP_NUMBERED:
@@ -759,7 +760,32 @@ class VarietyGuard(_PluginBase):
             len(kept),
             len(kept_numbered),
         )
+        self._settle_excluded_candidates(kwargs, skipped_items)
         return {**kwargs, "file_items": kept}
+
+    def _settle_excluded_candidates(
+        self, kwargs: Dict[str, Any], excluded: Iterable[Any]
+    ) -> None:
+        """把被摘掉的候选同步结算为「已跳过」，不改宿主任务与重试归属。
+
+        MP 3.3.1 起，宿主在调用 ``_build_transfer_tasks`` 之前用
+        ``submission.expect`` 冻结了完整候选清单。被插件移出 ``file_items``
+        的文件不会产生任务回执，宿主收尾时会把它们兜底成「本次整理未执行」；
+        若同一批里有别的失败，还会被一并记成整理失败。这里逐项补一条
+        skipped 回执，让整理历史与 App 回执如实显示「非正片已跳过」。
+        """
+        submission = kwargs.get("submission")
+        record = getattr(submission, "record", None)
+        if not callable(record):
+            return
+        for item in excluded:
+            try:
+                record(item, "skipped", "综艺正片守卫：非正片，已静默跳过")
+            except Exception as err:  # pragma: no cover - 宿主内部结构变化时保守放行
+                logger.debug(
+                    "【综艺正片守卫】写入跳过回执失败（不影响过滤）：%s", err
+                )
+                return
 
     # ==================== 回落模式：整理计划过滤（会留失败记录） ====================
 
@@ -780,7 +806,7 @@ class VarietyGuard(_PluginBase):
             logger.error("【综艺正片守卫】过滤失败，按原计划放行：%s", err, exc_info=True)
             return checkpoint
 
-    def _filter_plan_inner(
+    def _filter_plan_inner(  # noqa: C901
         self, checkpoint: Any, args: Tuple[Any, ...], kwargs: Dict[str, Any]
     ) -> Any:
         """回落模式过滤主体：判定作用域 → 逐项匹配关键词 → 重建计划。"""
@@ -1080,7 +1106,7 @@ class VarietyGuard(_PluginBase):
 
     # ==================== 记录与通知 ====================
 
-    def _record(
+    def _record(  # noqa: C901
         self,
         title: str,
         skipped: List[Tuple[str, str]],

@@ -56,6 +56,47 @@ class FakeMedia:
         self.metadata_category = ""
 
 
+class FakeSubmissionCollector:
+    """MP 3.3.1 整理回执收集器的最小复刻。
+
+    只保留与本插件相关的语义：``expect`` 冻结候选，``record`` 逐项消账，
+    收尾时把仍未消账的候选按整批结果兜底成 skipped / failed。
+    """
+
+    def __init__(self, enabled=True):
+        """按宿主参数决定是否真的收集回执。"""
+        self.enabled = enabled
+        self.items = []
+        self._pending = {}
+
+    def expect(self, file_items):
+        """冻结候选快照（宿主在调用建任务入口之前执行）。"""
+        if self.enabled:
+            self._pending.update(
+                {(item.storage, item.path): item for item, _bluray in file_items}
+            )
+
+    def record(self, fileitem, state, message=None, *, target_dir=None):
+        """登记单项回执，并从待执行清单里消账。"""
+        if not self.enabled:
+            return
+        self._pending.pop((fileitem.storage, fileitem.path), None)
+        self.items.append(
+            {
+                "path": fileitem.path,
+                "state": state,
+                "message": message,
+                "success": state in {"accepted", "completed", "retry_wait", "skipped"},
+            }
+        )
+
+    def result(self, success, message=""):
+        """收尾：未消账的候选按整批结果兜底。"""
+        for pending in list(self._pending.values()):
+            self.record(pending, "skipped" if success else "failed", message)
+        return self.items
+
+
 class PlanResult:
     """整理候选的轻量视图：保留旧断言读取 ``items`` 的习惯写法。"""
 
@@ -650,8 +691,8 @@ class VarietyGuardTestCase(unittest.TestCase):
             """伪造旧实例留下的第二层包装（同样带本插件身份标记）。"""
             return first_layer(owner_self, *args, **kwargs)
 
-        setattr(second_layer, "__varietyguard_layer__", "varietyguard")
-        setattr(second_layer, "__varietyguard_original__", first_layer)
+        second_layer.__varietyguard_layer__ = "varietyguard"
+        second_layer.__varietyguard_original__ = first_layer
         stub_workflow.TransferWorkflowOwner._build_transfer_tasks = second_layer
 
         self.plugin.stop_service()
@@ -1011,6 +1052,114 @@ class VarietyGuardTestCase(unittest.TestCase):
         self._enable()
         kwargs = {"file_items": [], "mediainfo": FakeMedia()}
         self.assertIs(self.plugin._filter_candidates(kwargs), kwargs)
+
+    # ---------------- D2. MP 3.3.1 整理回执 ----------------
+
+    def test_excluded_candidates_settle_as_skipped_in_submission(self):
+        """被摘掉的文件按「已跳过」结算，不随整批失败被误记成整理失败。"""
+        self._enable()
+        raw = [
+            (
+                SimpleNamespace(
+                    name="现在就出发.先导片.S04E01.mkv",
+                    path="/dl/x/先导.mkv",
+                    storage="local",
+                ),
+                False,
+            ),
+            (
+                SimpleNamespace(
+                    name="现在就出发.S04E02.mkv",
+                    path="/dl/x/正片.mkv",
+                    storage="local",
+                ),
+                False,
+            ),
+        ]
+        collector = FakeSubmissionCollector()
+        collector.expect(raw)
+        stub_workflow.TransferWorkflowOwner()._build_transfer_tasks(
+            file_items=raw,
+            mediainfo=FakeMedia(),
+            download_hash="hash-submission",
+            preview=False,
+            submission=collector,
+        )
+        collector.result(False, "整批失败")
+        by_path = {item["path"]: item for item in collector.items}
+        self.assertEqual(by_path["/dl/x/先导.mkv"]["state"], "skipped")
+        self.assertTrue(by_path["/dl/x/先导.mkv"]["success"])
+        self.assertIn("非正片", by_path["/dl/x/先导.mkv"]["message"])
+        # 正片仍由宿主执行回执，这里只验证插件没有替它擅自结账。
+        self.assertEqual(by_path["/dl/x/正片.mkv"]["state"], "failed")
+        self.plugin._flush_pending_batches()
+
+    def test_preview_does_not_settle_submission(self):
+        """预览不产生副作用，也不得改写宿主回执。"""
+        self._enable()
+        raw = [
+            (
+                SimpleNamespace(
+                    name="现在就出发.先导片.S04E01.mkv",
+                    path="/dl/x/先导.mkv",
+                    storage="local",
+                ),
+                False,
+            )
+        ]
+        collector = FakeSubmissionCollector()
+        collector.expect(raw)
+        stub_workflow.TransferWorkflowOwner()._build_transfer_tasks(
+            file_items=raw,
+            mediainfo=FakeMedia(),
+            download_hash="hash-preview",
+            preview=True,
+            submission=collector,
+        )
+        self.assertEqual(collector.items, [])
+        self.assertEqual(len(collector._pending), 1)
+
+    def test_submission_record_failure_does_not_block_filtering(self):
+        """回执写入异常时只记日志，过滤结果照常返回。"""
+        self._enable()
+
+        class BrokenSubmission(FakeSubmissionCollector):
+            """模拟宿主回执结构变化：record 直接抛错。"""
+
+            def record(self, fileitem, state, message=None, *, target_dir=None):
+                """固定抛错，验证插件不把回执故障扩散成整理故障。"""
+                raise RuntimeError("broken submission")
+
+        raw = [
+            (
+                SimpleNamespace(
+                    name="现在就出发.先导片.S04E01.mkv",
+                    path="/dl/x/先导.mkv",
+                    storage="local",
+                ),
+                False,
+            ),
+            (
+                SimpleNamespace(
+                    name="现在就出发.S04E02.mkv",
+                    path="/dl/x/正片.mkv",
+                    storage="local",
+                ),
+                False,
+            ),
+        ]
+        collector = BrokenSubmission()
+        collector.expect(raw)
+        result = stub_workflow.TransferWorkflowOwner()._build_transfer_tasks(
+            file_items=raw,
+            mediainfo=FakeMedia(),
+            download_hash="hash-broken",
+            preview=False,
+            submission=collector,
+        )
+        kept = [item.name for item, _bluray in result["file_items"]]
+        self.assertEqual(kept, ["现在就出发.S04E02.mkv"])
+        self.plugin._flush_pending_batches()
 
     # ---------------- E. 词表同步（可选能力） ----------------
 

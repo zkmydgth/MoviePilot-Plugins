@@ -52,6 +52,7 @@ MUTANTS = [
         "候选过滤失效：命中非正片的文件仍留在本轮候选里（会被建任务入库）",
         """            len(kept_numbered),
         )
+        self._settle_excluded_candidates(kwargs, skipped_items)
         return {**kwargs, "file_items": kept}""",
         """            len(kept_numbered),
         )
@@ -328,6 +329,13 @@ MUTANTS = [
         '                "endpoint": self.api_restore_default_keywords_http,',
         '                "endpoint": self.api_restore_default_keywords,',
         "应导致 test_api_endpoint_uses_http_wrapper 失败",
+    ),
+    (
+        "整理回执适配失效：摘掉候选后不结算 skipped（整批失败时被误记成整理失败）",
+        """        self._settle_excluded_candidates(kwargs, skipped_items)
+        return {**kwargs, "file_items": kept}""",
+        """        return {**kwargs, "file_items": kept}""",
+        "应导致 test_excluded_candidates_settle_as_skipped_in_submission 失败",
     ),
 ]
 
