@@ -24,10 +24,12 @@ from .douban_api import DoubanScoreClient
 from .matcher import (
     build_ai_messages,
     episode_slot,
+    normalize_title,
     parse_ai_bindings,
     season_marker,
     select_candidates,
-    title_related,
+    title_matches,
+    title_pool,
 )
 from .version import VERSION
 
@@ -1344,7 +1346,25 @@ class DoubanScoreWatch(_PluginBase):
         seasons = entry.get("seasons") or []
         # 单季订阅按季对齐豆瓣条目；多季订阅按整剧条目处理
         wanted_season = seasons[0] if len(seasons) == 1 else None
-        auto, pool, note = self._resolve_candidates(entry, candidates, client, wanted_season)
+        aliases = self._entry_aliases(entry, allow_fetch=False)
+        auto, pool, note = self._resolve_candidates(
+            entry, candidates, client, wanted_season, aliases
+        )
+        if (
+            not auto
+            and candidates
+            and not any(
+                title_matches(item.get("title"), title_pool(entry.get("title"), aliases))
+                for item in candidates
+            )
+        ):
+            # 豆瓣用的是另一套译名（如「航海王重制版」vs「海贼王 重制版」）：
+            # 取 TMDB 别名再匹配一次，别名只在首次需要时拉取并缓存到条目
+            fetched = self._entry_aliases(entry, allow_fetch=True)
+            if fetched:
+                auto, pool, note = self._resolve_candidates(
+                    entry, candidates, client, wanted_season, fetched
+                )
         if auto:
             self._bind(entry, auto, "search")
             entry["bindings"][-1]["match_note"] = note
@@ -1369,12 +1389,62 @@ class DoubanScoreWatch(_PluginBase):
         self._defer_match(entry)
         return False
 
+    def _entry_aliases(self, entry: Dict[str, Any], allow_fetch: bool = True) -> List[str]:
+        """
+        取得媒体的 TMDB 别名，用于比对豆瓣采用的另一套译名。
+
+        同一部作品常有多套中文译名（如「航海王重制版」与「海贼王 重制版」），
+        豆瓣条目可能只用其中一套，只按订阅标题比对会漏掉正确条目。
+        别名只在该条目首次需要时拉取一次并缓存，取不到时不写缓存，下一轮再试。
+
+        :param entry: 追踪条目
+        :param allow_fetch: 为 False 时只读已缓存的别名，不发请求
+        :return: 别名列表（不含与订阅标题相同的项）；非 TMDB 来源或获取失败时返回空列表
+        """
+        cached = entry.get("aliases")
+        if isinstance(cached, list) and cached:
+            return [str(item) for item in cached if str(item or "").strip()]
+        if not allow_fetch:
+            return []
+        media_source = str(entry.get("media_source") or "").strip()
+        media_id = str(entry.get("media_id") or "").strip()
+        if media_source != "themoviedb" or not media_id.isdigit():
+            return []
+        try:
+            from app.modules.themoviedb.tmdbapi import TmdbApi
+            from app.schemas.types import MediaType
+
+            meta_type = (
+                MediaType.TV if str(entry.get("type") or "") == "电视剧" else MediaType.MOVIE
+            )
+            info = TmdbApi().get_info(meta_type, int(media_id)) or {}
+            names = [
+                str(name).strip()
+                for name in (info.get("names") or [])
+                if str(name or "").strip()
+            ]
+        except Exception as error:  # noqa: BLE001 - 别名仅辅助匹配，失败不阻断匹配流程
+            logger.warning(f"【豆瓣开分】读取 {entry.get('key')} 的 TMDB 别名失败：{error}")
+            return []
+        title_norm = normalize_title(entry.get("title"))
+        aliases: List[str] = []
+        for name in names:
+            normalized = normalize_title(name)
+            if not normalized or normalized == title_norm:
+                continue
+            if all(normalize_title(existing) != normalized for existing in aliases):
+                aliases.append(name)
+        if aliases:
+            entry["aliases"] = aliases[:12]
+        return aliases
+
     def _resolve_candidates(
         self,
         entry: Dict[str, Any],
         candidates: List[Dict[str, Any]],
         client: DoubanScoreClient,
         wanted_season: Optional[int],
+        aliases: Optional[List[str]] = None,
     ) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]], str]:
         """
         在候选中确定要绑定的豆瓣条目。
@@ -1386,22 +1456,31 @@ class DoubanScoreWatch(_PluginBase):
         :param candidates: 豆瓣候选
         :param client: 豆瓣查询客户端，用于补齐条目集数
         :param wanted_season: 单季订阅的季号
+        :param aliases: 订阅媒体的别名（TMDB 译名）
         :return: (自动绑定条目或 None, 候选列表, 判定说明)
         """
         if not candidates:
             return None, [], "豆瓣未搜到条目"
-        candidates = self._narrow_by_season_year(entry, candidates, wanted_season)
+        titles = title_pool(entry.get("title"), aliases)
+        candidates = self._narrow_by_season_year(entry, candidates, wanted_season, titles)
         current_episode = self._current_episode(entry)
         # 没有集数信息时退回纯标题/年份匹配
         if not current_episode:
             result = select_candidates(
-                candidates, str(entry.get("title") or ""), entry.get("year"), wanted_season
+                candidates,
+                str(entry.get("title") or ""),
+                entry.get("year"),
+                wanted_season,
+                aliases=aliases,
             )
             return result.get("auto"), result.get("candidates") or [], str(result.get("reason") or "")
         enriched = self._enrich_candidates(entry, candidates, client)
         if wanted_season:
             same = [
-                item for item in enriched if season_marker(item.get("title")) == wanted_season
+                item
+                for item in enriched
+                if season_marker(item.get("title")) == wanted_season
+                and title_matches(item.get("title"), titles)
             ]
             if len(same) == 1:
                 episodes = same[0].get("episodes")
@@ -1421,7 +1500,11 @@ class DoubanScoreWatch(_PluginBase):
                     f"{hit.get('title')}（当前第 {current_episode} 集）",
                 )
         result = select_candidates(
-            enriched, str(entry.get("title") or ""), entry.get("year"), wanted_season
+            enriched,
+            str(entry.get("title") or ""),
+            entry.get("year"),
+            wanted_season,
+            aliases=aliases,
         )
         if result.get("auto"):
             return result.get("auto"), [], str(result.get("reason") or "")
@@ -1432,6 +1515,7 @@ class DoubanScoreWatch(_PluginBase):
         entry: Dict[str, Any],
         candidates: List[Dict[str, Any]],
         wanted_season: Optional[int],
+        titles: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         """
         单季订阅第 2 季及以后时，排除明显属于前几季的同名条目。
@@ -1443,6 +1527,7 @@ class DoubanScoreWatch(_PluginBase):
         :param entry: 追踪条目
         :param candidates: 豆瓣候选
         :param wanted_season: 单季订阅的季号
+        :param titles: 待比对标题池（订阅标题与别名），缺省只用订阅标题
         :return: 收窄后的候选；无法判断或收窄后为空时返回原候选
         """
         if not wanted_season or wanted_season < 2 or len(candidates) < 2:
@@ -1451,8 +1536,8 @@ class DoubanScoreWatch(_PluginBase):
             base_year = int(str(entry.get("year") or "").strip())
         except (TypeError, ValueError):
             return candidates
-        title = entry.get("title")
-        siblings = [item for item in candidates if title_related(item.get("title"), title)]
+        pool = titles or title_pool(entry.get("title"))
+        siblings = [item for item in candidates if title_matches(item.get("title"), pool)]
         if len(siblings) < 2:
             return candidates
         floor = base_year + wanted_season - 1

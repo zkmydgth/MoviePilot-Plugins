@@ -180,6 +180,70 @@ class DoubanScoreWatchTestCase(unittest.TestCase):
         self.assertEqual(result["candidates"], [])
         self.assertIn("没有第2季", result["reason"])
 
+    def test_season_marker_requires_title_related(self):
+        """豆瓣搜索出的「唯一第1季」若标题无关，不能自动绑定。
+
+        实测案例：订阅「航海王重制版」时豆瓣搜索返回一堆「重制版」条目，
+        其中只有「水果篮子 第一季」带第 1 季标记，旧逻辑直接绑定它。
+        """
+        result = select_candidates(
+            [
+                {"douban_id": "36689842", "title": "海贼王 重制版", "year": "2027"},
+                {"douban_id": "5337558", "title": "水果篮子 第一季", "year": "2019"},
+            ],
+            "航海王重制版",
+            "2027",
+            1,
+        )
+        self.assertIsNone(result["auto"])
+        ids = [item["douban_id"] for item in result["candidates"]]
+        self.assertNotIn("5337558", ids)
+
+    def test_season_marker_unrelated_only_asks_for_confirm(self):
+        """带季标记的候选全都与订阅标题无关时，只列候选等确认。"""
+        result = select_candidates(
+            [
+                {"douban_id": "5337558", "title": "水果篮子 第一季", "year": "2019"},
+                {"douban_id": "5337559", "title": "水果篮子 第二季", "year": "2020"},
+            ],
+            "航海王重制版",
+            "2027",
+            1,
+        )
+        self.assertIsNone(result["auto"])
+        self.assertIn("不一致", result["reason"])
+
+    def test_alias_binds_correct_douban_entry(self):
+        """订阅标题与豆瓣译名不同时，用 TMDB 别名命中正确条目。"""
+        result = select_candidates(
+            [
+                {"douban_id": "36689842", "title": "海贼王 重制版", "year": "2027"},
+                {"douban_id": "5337558", "title": "水果篮子 第一季", "year": "2019"},
+                {"douban_id": "37259287", "title": "凹凸世界·新生", "year": "2025"},
+            ],
+            "航海王重制版",
+            "2027",
+            1,
+            aliases=["海贼王重制版", "THE ONE PIECE"],
+        )
+        self.assertIsNotNone(result["auto"])
+        self.assertEqual(result["auto"]["douban_id"], "36689842")
+        self.assertIn("别名", result["reason"])
+
+    def test_resolve_candidates_uses_alias(self):
+        """插件内部候选解析同样接受别名，避免只修纯函数、实际匹配流程仍错绑。"""
+        entry = self._entry(title="航海王重制版", year="2027", seasons=[1])
+        candidates = [
+            {"douban_id": "36689842", "title": "海贼王 重制版", "year": "2027", "rating": 0, "votes": 0},
+            {"douban_id": "5337558", "title": "水果篮子 第一季", "year": "2019", "rating": 0, "votes": 0},
+        ]
+        auto, _pool, note = self.plugin._resolve_candidates(
+            entry, candidates, FakeClient(), 1, ["海贼王重制版"]
+        )
+        self.assertIsNotNone(auto)
+        self.assertEqual(auto["douban_id"], "36689842")
+        self.assertIn("别名", note)
+
     def test_season_marker_recognizes_tail_number(self):
         """豆瓣「剧名+数字」命名应识别为季号，「年番N」不算。"""
         from matcher import season_marker

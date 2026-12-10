@@ -156,18 +156,54 @@ def title_related(left: Any, right: Any) -> bool:
     return first == second or first in second or second in first
 
 
+def title_pool(title: Any, aliases: Optional[List[str]] = None) -> List[str]:
+    """
+    合并订阅标题与 TMDB 别名，作为候选标题的比对池。
+
+    同一部作品常有多套中文译名（例如「航海王重制版」与「海贼王 重制版」），
+    豆瓣条目用的可能不是订阅标题那一套；只用订阅标题比对会漏掉正确条目。
+
+    :param title: 订阅标题
+    :param aliases: TMDB 别名列表
+    :return: 去重后的待比对标题，首个元素始终为订阅标题
+    """
+    values: List[str] = []
+    for item in [title, *(aliases or [])]:
+        text = str(item or "").strip()
+        if not text:
+            continue
+        normalized = normalize_title(text)
+        if normalized and all(normalize_title(existing) != normalized for existing in values):
+            values.append(text)
+    return values
+
+
+def title_matches(candidate_title: Any, titles: List[str]) -> bool:
+    """
+    判断候选标题是否与待比对标题池中的任一条属于同一部作品。
+
+    :param candidate_title: 豆瓣候选标题
+    :param titles: 待比对标题池（订阅标题与别名）
+    :return: 命中任一标题时为 True
+    """
+    return any(title_related(candidate_title, item) for item in titles)
+
+
 def select_candidates(
     candidates: List[Dict[str, Any]],
     title: str,
     year: Any,
     season: Optional[int] = None,
     limit: int = 5,
+    aliases: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
     在豆瓣候选中挑选可自动绑定的条目。
 
     判定顺序：已知季号时先按标题里的季标记对齐（豆瓣按季拆分的情况）；再看整剧条目，
     最后按年份收敛（相差不超过两年）与标题完全一致/互相包含。
+    季标记对齐与标题判定都必须「标题相关」：豆瓣搜索会把「重制版」这类关键词搜出
+    一堆无关剧集，只按「唯一的第 N 季」绑定就会错绑（航海王重制版 → 水果篮子 第一季）。
     只有唯一命中的候选才自动绑定，其余返回候选列表等人工或 AI 处理。
 
     :param candidates: 豆瓣候选条目
@@ -175,11 +211,14 @@ def select_candidates(
     :param year: 订阅年份
     :param season: 订阅季号；多季或未知时传 None
     :param limit: 返回候选的最大数量
+    :param aliases: 订阅媒体的别名（TMDB 译名），用于比对豆瓣采用的另一套译名
     :return: {"auto": 自动绑定条目或 None, "candidates": 候选列表, "reason": 判定说明}
     """
     normalized = normalize_title(title)
     if not candidates:
         return {"auto": None, "candidates": [], "reason": "豆瓣无可匹配条目"}
+    titles = title_pool(title, aliases)
+    alias_norms = {normalize_title(item) for item in titles[1:]}
     wanted_season: Optional[int] = None
     if season is not None:
         try:
@@ -189,10 +228,17 @@ def select_candidates(
     whole = [item for item in candidates if season_marker(item.get("title")) is None]
     if wanted_season and wanted_season > 0:
         same = [
-            item for item in candidates if season_marker(item.get("title")) == wanted_season
+            item
+            for item in candidates
+            if season_marker(item.get("title")) == wanted_season
+            and title_matches(item.get("title"), titles)
         ]
         if len(same) == 1:
-            return {"auto": same[0], "candidates": [], "reason": f"第{wanted_season}季唯一命中"}
+            candidate = same[0]
+            note = f"第{wanted_season}季唯一命中"
+            if normalize_title(candidate.get("title")) != normalized:
+                note = f"{note}（别名「{candidate.get('title')}」）"
+            return {"auto": candidate, "candidates": [], "reason": note}
         if len(same) > 1:
             return {
                 "auto": None,
@@ -200,6 +246,15 @@ def select_candidates(
                 "reason": f"豆瓣有多个第{wanted_season}季候选",
             }
         if not whole:
+            marked = [
+                item for item in candidates if season_marker(item.get("title")) == wanted_season
+            ]
+            if marked:
+                return {
+                    "auto": None,
+                    "candidates": candidates[: max(1, limit)],
+                    "reason": f"豆瓣第{wanted_season}季条目与订阅标题不一致，需要确认",
+                }
             others = sorted(
                 {
                     marker
@@ -220,17 +275,24 @@ def select_candidates(
     # 年份窗口内的候选优先：豆瓣条目年份通常是该条目的首播年
     in_year = [item for item in candidates if year_gap(item.get("year"), year) <= 2]
     base = in_year or list(candidates)
-    # 只有标题相关的候选才允许自动绑定，避免「同年唯一但完全不同的条目」被误绑
-    related = [item for item in base if title_related(item.get("title"), title)]
+    # 只有标题相关（订阅标题或别名）的候选才允许自动绑定，避免「同年唯一但完全不同的条目」被误绑
+    related = [item for item in base if title_matches(item.get("title"), titles)]
     exact = [item for item in related if normalize_title(item.get("title")) == normalized]
+    if not exact:
+        exact = [item for item in related if normalize_title(item.get("title")) in alias_norms]
     pool = exact or related
     if len(pool) == 1:
         candidate = pool[0]
         gap = year_gap(candidate.get("year"), year)
-        same_title = normalize_title(candidate.get("title")) == normalized
-        # 年份最多差一年；仅同名条目放宽到两年
-        if gap <= 1 or (same_title and gap <= 2):
-            return {"auto": candidate, "candidates": [], "reason": "标题与年份唯一命中"}
+        candidate_norm = normalize_title(candidate.get("title"))
+        same_title = candidate_norm == normalized
+        alias_hit = not same_title and candidate_norm in alias_norms
+        # 年份最多差一年；同名或别名完全一致时放宽到两年
+        if gap <= 1 or ((same_title or alias_hit) and gap <= 2):
+            note = "标题与年份唯一命中"
+            if alias_hit:
+                note = f"别名「{candidate.get('title')}」与年份唯一命中"
+            return {"auto": candidate, "candidates": [], "reason": note}
     limited = (pool or base)[: max(1, limit)]
     if pool:
         return {
