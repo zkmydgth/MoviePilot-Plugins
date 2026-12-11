@@ -161,16 +161,10 @@ MUTANTS = [
     (
         "外部条目不再保留：整条覆盖用户手加的词",
         """            foreign = self._foreign_rule_entries(current, desired)
-            merged = [item for item in foreign + desired.split("|") if item]""",
+            merged = [item for item in foreign + desired_words if item]""",
         """            foreign = self._foreign_rule_entries(current, desired)
-            merged = [item for item in desired.split("|") if item]""",
+            merged = [item for item in desired_words if item]""",
         "应导致 test_rule_sync_mirrors_keywords_into_rule 失败",
-    ),
-    (
-        "歧义词误写进规则：搜索阶段就会拒掉可能正确的正片",
-        """            desired = "|".join(self._exclude_keywords)""",
-        """            desired = "|".join(self._exclude_keywords + self._ambiguous_keywords)""",
-        "应导致 test_rule_sync_only_writes_strong_words 失败",
     ),
     (
         "规则原文不再留档：覆盖后无法回滚",
@@ -201,6 +195,26 @@ MUTANTS = [
         "应导致 test_fail_open_on_internal_error 失败",
     ),
     (
+        "词表同步忽略集号保留开关：开关开启时仍把歧义词写进规则",
+        """        words = list(self._exclude_keywords)
+        if not self._keep_numbered:
+            words.extend(self._ambiguous_keywords)""",
+        """        words = list(self._exclude_keywords)
+        if True:
+            words.extend(self._ambiguous_keywords)""",
+        "应导致 test_rule_sync_only_writes_strong_words_when_keep_numbered_on 失败",
+    ),
+    (
+        "词表同步漏掉歧义词：开关关闭时也只写强词",
+        """        words = list(self._exclude_keywords)
+        if not self._keep_numbered:
+            words.extend(self._ambiguous_keywords)""",
+        """        words = list(self._exclude_keywords)
+        if False:
+            words.extend(self._ambiguous_keywords)""",
+        "应导致 test_rule_sync_writes_ambiguous_when_keep_numbered_off 失败",
+    ),
+    (
         "词表同步安全闸失效：词表异常（项数越界/含 | 或换行/正则非法）也照写目标规则",
         """        if not RULE_SYNC_MIN_ITEMS <= len(items) <= RULE_SYNC_MAX_ITEMS:""",
         """        if False:""",
@@ -221,10 +235,12 @@ MUTANTS = [
         "应导致 test_batch_files_merge_into_one_notification 失败",
     ),
     (
-        "重复扫描去重失效：同一种子同样的文件集合反复通知与计数",
-        """        if previous and previous[1] == names and now - previous[0] < BATCH_DEDUPE_TTL_SECONDS:""",
-        """        if False:""",
-        "应导致 test_repeated_scan_does_not_notify_twice 失败",
+        "通知去重失效：同一文件跨种子/跨重载反复通知与计数",
+        """                if not self._recently_notified(name, now, dry_run)""",
+        """                if True""",
+        "应导致 test_repeated_scan_does_not_notify_twice / "
+        "test_same_file_across_torrents_notifies_once / "
+        "test_notify_dedupe_survives_plugin_reload 失败",
     ),
     (
         "保留计数丢失：通知里永远写「保留 0 个正片」",

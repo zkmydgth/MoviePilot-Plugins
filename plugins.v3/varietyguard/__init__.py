@@ -44,10 +44,11 @@
   并在详情页标红，避免「片库悄悄缺内容」无人察觉；措辞只描述本批次事实，不夸大成整季结论。
 - **失效不静默**：候选接缝不可用时回落到整理计划过滤并告警；两条接缝都不可用时
   只记状态并告警，绝不阻断整理。
-- **可选词表同步**（配置 ``sync_rule_id``）：插件在加载与保存配置时，把**强词**写入指定的
-  自定义过滤规则 —— 新增与删减都同步、即时生效、不额外消耗模型额度；用户手工加进该规则的
-  条目会被保留，覆盖前的原文另存快照；留空即关闭；目标规则不存在或词表异常时只记日志、
-  绝不改动规则（歧义词不写进规则：规则层无法表达「带集号保留」）。
+- **可选词表同步**（配置 ``sync_rule_id``）：插件在加载与保存配置时把生效词表写入指定的
+  自定义过滤规则 —— 强词始终同步；歧义词随「歧义词遇集号保留」开关决定是否同步
+  （开关关闭时同步，开启时不同步并清掉上次同步的歧义词，因为规则层无法表达「带集号保留」）。
+  新增与删减都同步、即时生效、不额外消耗模型额度；用户手工加进该规则的条目会被保留，
+  覆盖前的原文另存快照；留空即关闭；目标规则不存在或词表异常时只记日志、绝不改动规则。
 """
 
 import dataclasses
@@ -269,6 +270,7 @@ DATA_KEY_RECORDS = "records"
 DATA_KEY_RULE_SYNC = "rule_sync"
 DATA_KEY_RULE_HISTORY = "rule_history"
 DATA_KEY_RESTORE_PENDING = "restore_pending"
+DATA_KEY_NOTIFIED_FILES = "notified_files"
 
 # 词表同步（可选能力）：一次性任务 ID 与写入前的安全闸区间
 RULE_SYNC_JOB_ID = "sync_rule_keywords"
@@ -309,8 +311,12 @@ DATA_KEY_PATCH_ALERT = "patch_alert"
 BATCH_NOTIFY_DEBOUNCE_SECONDS = 120
 # 汇总最长等待：包太大时也不无限延后
 BATCH_NOTIFY_MAX_HOLD_SECONDS = 900
-# 同一批次（同一种子）相同文件集合在此时长内只通知一次，避免重复扫描刷屏
-BATCH_DEDUPE_TTL_SECONDS = 6 * 3600
+# 通知去重：同一个文件在此时长内只进入一次通知。
+# 去重维度是「文件名」而不是种子 hash —— 同一整季包被多个站点重复下载时（hash 不同、
+# 文件名相同）也只通知一次；台账持久化在插件数据里，插件重载后仍然有效。
+NOTIFY_DEDUPE_TTL_SECONDS = 6 * 3600
+# 通知去重台账的条数上限（超出时丢弃最旧记录，避免插件数据无限膨胀）
+NOTIFY_DEDUPE_MAX_ENTRIES = 5000
 
 # 统计读改写是跨线程的（整理任务可能并发），用进程内锁串行化
 _STATS_LOCK = threading.RLock()
@@ -357,7 +363,8 @@ class VarietyGuard(_PluginBase):
 
     # 待汇总的跳过批次：同一整理批次（同一种子）的文件合并成一条通知
     _pending_batches: Dict[str, Dict[str, Any]] = {}
-    _recent_batches: Dict[str, Tuple[float, frozenset]] = {}
+    # 通知去重台账：文件名 -> 最近一次通知的时间戳（跨种子、跨插件重载生效）
+    _notified_files: Dict[str, float] = {}
 
     # ==================== 生命周期 ====================
 
@@ -366,7 +373,7 @@ class VarietyGuard(_PluginBase):
         self.stop_service()
         self._reset_runtime_state()
         self._pending_batches = {}
-        self._recent_batches = {}
+        self._notified_files = self._load_notified_files()
         if not config:
             return
         self._enabled = bool(config.get("enabled"))
@@ -981,6 +988,64 @@ class VarietyGuard(_PluginBase):
         for key in keys:
             self._flush_batch(key)
 
+    def _load_notified_files(self) -> Dict[str, float]:
+        """从插件数据加载通知去重台账，并丢弃已过期的记录。"""
+        try:
+            raw = self.get_data(DATA_KEY_NOTIFIED_FILES)
+        except Exception as err:  # pragma: no cover - 读失败不得影响过滤
+            logger.error("【综艺正片守卫】读取通知去重台账失败：%s", err)
+            return {}
+        items = raw.get("items") if isinstance(raw, dict) else None
+        if not isinstance(items, dict):
+            return {}
+        now = time.time()
+        ledger: Dict[str, float] = {}
+        for name, stamp in items.items():
+            try:
+                timestamp = float(stamp)
+            except (TypeError, ValueError):
+                continue
+            if name and now - timestamp <= NOTIFY_DEDUPE_TTL_SECONDS:
+                ledger[str(name)] = timestamp
+        return ledger
+
+    def _prune_notified_files(self, now: float) -> Dict[str, float]:
+        """清理过期去重记录；超过条数上限时只保留最新的那一批。"""
+        alive = {
+            name: stamp
+            for name, stamp in self._notified_files.items()
+            if now - stamp <= NOTIFY_DEDUPE_TTL_SECONDS
+        }
+        if len(alive) > NOTIFY_DEDUPE_MAX_ENTRIES:
+            newest = sorted(alive.items(), key=lambda item: item[1], reverse=True)
+            alive = dict(newest[:NOTIFY_DEDUPE_MAX_ENTRIES])
+        self._notified_files = alive
+        return alive
+
+    @staticmethod
+    def _notify_ledger_key(name: str, dry_run: bool) -> str:
+        """去重台账键：试运行与正式过滤各用一套命名空间，互不抑制。"""
+        return f"dry:{name}" if dry_run else name
+
+    def _recently_notified(self, name: str, now: float, dry_run: bool) -> bool:
+        """判断该文件是否仍在通知去重窗口内。"""
+        stamp = self._notified_files.get(self._notify_ledger_key(name, dry_run))
+        return stamp is not None and now - stamp <= NOTIFY_DEDUPE_TTL_SECONDS
+
+    def _remember_notified(self, names: Iterable[str], now: float, dry_run: bool) -> None:
+        """把本次真正进入通知的文件写入去重台账并持久化。"""
+        for name in names:
+            if name:
+                self._notified_files[self._notify_ledger_key(name, dry_run)] = now
+        try:
+            alive = self._prune_notified_files(now)
+            self.save_data(
+                DATA_KEY_NOTIFIED_FILES,
+                {"updated": time.strftime("%Y-%m-%d %H:%M:%S"), "items": alive},
+            )
+        except Exception as err:  # pragma: no cover - 落盘失败不得影响过滤
+            logger.error("【综艺正片守卫】保存通知去重台账失败：%s", err)
+
     def _flush_batch(self, key: str) -> None:
         """结算一个批次：一次记账 + 最多一条通知。"""
         with _BATCH_LOCK:
@@ -995,34 +1060,41 @@ class VarietyGuard(_PluginBase):
         skipped: List[Tuple[str, str]] = list(bucket.get("skipped") or [])
         if not skipped:
             return
-        names = frozenset(name for name, _ in skipped)
+        dry_run = bool(bucket.get("dry_run"))
         now = time.time()
         with _BATCH_LOCK:
-            previous = self._recent_batches.get(key)
-            for stale_key, (stamp, _names) in list(self._recent_batches.items()):
-                if now - stamp > BATCH_DEDUPE_TTL_SECONDS:
-                    self._recent_batches.pop(stale_key, None)
-            self._recent_batches[key] = (now, names)
-        if previous and previous[1] == names and now - previous[0] < BATCH_DEDUPE_TTL_SECONDS:
-            logger.debug("【综艺正片守卫】%s 同一批次重复扫描，跳过重复通知", key)
-            return
+            fresh = [
+                (name, keyword)
+                for name, keyword in skipped
+                if not self._recently_notified(name, now, dry_run)
+            ]
+            if not fresh:
+                logger.debug(
+                    "【综艺正片守卫】%s 同批文件已在通知去重窗口内通知过，跳过重复通知",
+                    key,
+                )
+                return
+            self._remember_notified(
+                (name for name, _keyword in fresh), now, dry_run
+            )
 
         title = str(bucket.get("title") or "未知媒体")
         kept = int(bucket.get("kept") or 0)
-        dry_run = bool(bucket.get("dry_run"))
         # 「本批次没有正片」只是本次汇总窗口内的事实，不夸大成整季结论。
         full_skip = (not dry_run) and kept <= 0
+        ignored = len(skipped) - len(fresh)
         self._record(
             title,
-            skipped,
+            fresh,
             applied=not dry_run,
             numbered=bucket.get("numbered") or (),
             full_skip=full_skip,
         )
         logger.info(
-            "【综艺正片守卫】%s 汇总 %d 个非正片文件（保留正片 %d 个，%s）",
+            "【综艺正片守卫】%s 汇总 %d 个新非正片文件（另有 %d 个已通知过；保留正片 %d 个，%s）",
             title,
-            len(skipped),
+            len(fresh),
+            ignored,
             kept,
             "试运行，未过滤" if dry_run else ("该批次无正片" if full_skip else "部分跳过"),
         )
@@ -1030,7 +1102,9 @@ class VarietyGuard(_PluginBase):
             return
         if not (self._notify or full_skip):
             return
-        self._notify_skip(title, skipped, full_skip=full_skip, kept=kept)
+        self._notify_skip(
+            title, fresh, full_skip=full_skip, kept=kept, ignored=ignored
+        )
 
     def _decide(self, text: str) -> Tuple[str, str]:
         """判定单个候选文件：返回（动作, 命中词）。
@@ -1211,18 +1285,26 @@ class VarietyGuard(_PluginBase):
         skipped: List[Tuple[str, str]],
         full_skip: bool = False,
         kept: int = 0,
+        ignored: int = 0,
     ) -> None:
         """发送一条批次汇总通知（一次整理批次只发这一条）。
 
         普通跳过遵守 ``notify`` 开关；**本批次一个正片都没保留时强制发送**——这种情形
         会让片库缺内容，不能因为开关关闭而无声无息。措辞只描述本批次事实，不夸大成
-        「整季」结论：宿主逐文件调用时，汇总窗口内看不到后续文件。
+        「整季」结论：宿主逐文件调用时，汇总窗口内看不到后续文件。``ignored`` 是
+        本次因命中通知去重窗口而未重复列出的文件数（只在正文补一句说明）。
         """
         if not skipped or not (self._notify or full_skip):
             return
         try:
             lines = [f"- {name}（命中：{keyword}）" for name, keyword in skipped[:10]]
             more = f"\n…另有 {len(skipped) - 10} 个文件" if len(skipped) > 10 else ""
+            dedupe_note = (
+                f"\n（另有 {ignored} 个同一文件已在 {NOTIFY_DEDUPE_TTL_SECONDS // 3600} 小时"
+                "内通知过，未重复列出。）"
+                if ignored > 0
+                else ""
+            )
             if full_skip:
                 title_text = f"【综艺正片守卫】本批次 {len(skipped)} 个候选均为非正片，已跳过"
                 head = (
@@ -1239,7 +1321,7 @@ class VarietyGuard(_PluginBase):
             self.post_message(
                 mtype=MessageType.Plugin,
                 title=title_text,
-                text=head + "\n".join(lines) + more,
+                text=head + "\n".join(lines) + more + dedupe_note,
             )
         except Exception as err:  # pragma: no cover - 通知失败不得影响整理
             logger.error("【综艺正片守卫】发送通知失败：%s", err)
@@ -1352,19 +1434,32 @@ class VarietyGuard(_PluginBase):
                 "【综艺正片守卫】调度器未运行，本次跳过词表同步（下次保存配置会自动重试）"
             )
 
-    async def _sync_rule_keywords(self) -> None:
-        """把强词写入目标自定义过滤规则（任何异常都只记日志）。
+    def _rule_target_keywords(self) -> List[str]:
+        """返回本次应写入过滤规则的词表。
 
-        只写强词：规则层是单条正则，无法表达「歧义词遇到集号就保留」，写进去等于在
-        订阅搜索阶段就拒掉可能正确的正片。用户手工加进该规则的条目会被保留，覆盖前的
-        原文另存快照，便于回滚。
+        强词始终写入；歧义词只在关闭「歧义词遇集号保留」时写入——规则层是单条正则，
+        无法表达「歧义词遇到集号就保留」，开关开启时写进去等于在订阅搜索阶段就拒掉
+        可能正确的正片。开关开启时，上一次同步进去的歧义词会被当作插件词清理掉。
+        """
+        words = list(self._exclude_keywords)
+        if not self._keep_numbered:
+            words.extend(self._ambiguous_keywords)
+        return _dedupe(words)
+
+    async def _sync_rule_keywords(self) -> None:
+        """把生效词表写入目标自定义过滤规则（任何异常都只记日志）。
+
+        强词始终同步；歧义词随「歧义词遇集号保留」开关决定是否同步（关闭时同步，
+        开启时不同步并清理上次同步的歧义词）。用户手工加进该规则的条目会被保留，
+        覆盖前的原文另存快照，便于回滚。
         """
         rule_id = self._sync_rule_id
         if not rule_id:
             return
         try:
-            desired = "|".join(self._exclude_keywords)
-            rejected = self._rule_sync_guard(desired)
+            desired_words = self._rule_target_keywords()
+            desired = "|".join(desired_words)
+            rejected = self._rule_sync_guard(desired, desired_words)
             if rejected:
                 logger.error("【综艺正片守卫】词表同步已跳过（安全闸）：%s", rejected)
                 return
@@ -1382,7 +1477,7 @@ class VarietyGuard(_PluginBase):
                 return
             current = str(target.get("exclude") or "")
             foreign = self._foreign_rule_entries(current, desired)
-            merged = [item for item in foreign + desired.split("|") if item]
+            merged = [item for item in foreign + desired_words if item]
             final = "|".join(merged)
             if current == final:
                 return  # 已一致：静默
@@ -1412,7 +1507,10 @@ class VarietyGuard(_PluginBase):
                 {
                     "time": time.strftime("%Y-%m-%d %H:%M:%S"),
                     "rule_id": rule_id,
-                    "count": len(self._exclude_keywords),
+                    "count": len(desired_words),
+                    "strong_count": len(self._exclude_keywords),
+                    "ambiguous_count": len(desired_words) - len(self._exclude_keywords),
+                    "keep_numbered": self._keep_numbered,
                     "added": added,
                     "removed": removed,
                     "foreign_kept": foreign,
@@ -1427,8 +1525,11 @@ class VarietyGuard(_PluginBase):
                     "、".join(foreign[:5]),
                 )
             logger.info(
-                "【综艺正片守卫】已同步 %d 项强词到过滤规则 %s（新增 %d、删除 %d、保留了 %d 项外部条目）",
+                "【综艺正片守卫】已同步 %d 项词（强词 %d、歧义词 %d）到过滤规则 %s"
+                "（新增 %d、删除 %d、保留了 %d 项外部条目）",
+                len(desired_words),
                 len(self._exclude_keywords),
+                len(desired_words) - len(self._exclude_keywords),
                 rule_id,
                 len(added),
                 len(removed),
@@ -1482,9 +1583,9 @@ class VarietyGuard(_PluginBase):
         except Exception as err:  # pragma: no cover - 留档失败不得阻断同步
             logger.error("【综艺正片守卫】规则原文留档失败：%s", err)
 
-    def _rule_sync_guard(self, desired: str) -> str:
+    def _rule_sync_guard(self, desired: str, words: Optional[List[str]] = None) -> str:
         """校验待写入的规则文本；返回非空字符串表示应当跳过本次同步。"""
-        items = self._exclude_keywords
+        items = words if words is not None else self._exclude_keywords
         if not RULE_SYNC_MIN_ITEMS <= len(items) <= RULE_SYNC_MAX_ITEMS:
             return (
                 f"词表项数 {len(items)} 超出安全区间 "
@@ -1578,6 +1679,8 @@ class VarietyGuard(_PluginBase):
             f"累计跳过：{stats.get('total_skipped') or 0} 个文件\n"
             f"试运行命中：{stats.get('total_dry_run_hits') or 0} 个文件\n"
             f"歧义词因集号保留：{stats.get('kept_numbered') or 0} 个文件（{numbered_detail}）\n"
+            f"通知去重台账：{len(self._notified_files)} 个文件"
+            f"（{NOTIFY_DEDUPE_TTL_SECONDS // 3600} 小时窗口，跨种子与插件重载生效）\n"
             f"{full_skip_line}\n"
             f"最近执行：{stats.get('last_run') or '无'}\n"
             f"关键词命中：{detail}"
@@ -1968,7 +2071,8 @@ class VarietyGuard(_PluginBase):
                                             "model": "keep_numbered",
                                             "label": "歧义词遇到带集号的整集命名时保留",
                                             "persistent-hint": True,
-                                            "hint": "默认开启。关闭后退回旧行为：歧义词命中即跳过（会重新出现「S04E01.巅峰对决」被误杀的情况）。",
+                                            "hint": "默认开启。关闭后退回旧行为：歧义词命中即跳过（会重新出现「S04E01.巅峰对决」被误杀的情况）；"
+                                            "同时把歧义词一并同步到下面指定的自定义过滤规则。",
                                         },
                                     },
                                 ],
@@ -2133,9 +2237,10 @@ class VarietyGuard(_PluginBase):
                                         },
                                     },
                                     self._form_note(
-                                        "填写自定义过滤规则的 ID（如 RULE4）：插件在加载与保存配置时把「强词」写入该规则的「排除」项"
-                                        "—— 新增与删减都会同步、即时生效、不消耗模型额度。歧义词不写入"
-                                        "（规则层无法表达「带集号保留」）。你手工加进该规则的条目会被保留，"
+                                        "填写自定义过滤规则的 ID（如 RULE4）：插件在加载与保存配置时把生效词表写入该规则的「排除」项"
+                                        "—— 强词始终同步；歧义词只在关闭「歧义词遇到带集号的整集命名时保留」时同步，"
+                                        "开关开启时不同步并会清掉上次同步的歧义词（规则层无法表达「带集号保留」）。"
+                                        "新增与删减都会同步、即时生效、不消耗模型额度。你手工加进该规则的条目会被保留，"
                                         "覆盖前的原文另存 5 份快照；停用插件不会自动复原规则。"
                                         "留空则完全不动作；规则不存在、词表项数超出 10~200、或拼接后的正则不合法时，"
                                         "只记日志、不改动规则。"

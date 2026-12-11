@@ -385,8 +385,8 @@ class VarietyGuardTestCase(unittest.TestCase):
         self.assertIn("先导片.S04E01", message["text"])
         self.assertIn("纯享.S04E02", message["text"])
 
-    def test_different_torrents_notify_separately(self):
-        """不同种子各自汇总，不互相吞并。"""
+    def test_different_files_notify_separately(self):
+        """不同文件各自汇总，不互相吞并。"""
         self._enable(notify=True)
         self._plan(
             FakeMedia(),
@@ -402,6 +402,48 @@ class VarietyGuardTestCase(unittest.TestCase):
         )
         self.plugin._flush_pending_batches()
         self.assertEqual(len(self.plugin.sent_messages), 2)
+
+    def test_same_file_across_torrents_notifies_once(self):
+        """同一文件被多个站点重复下载（不同种子 hash）时只通知一次。"""
+        self._enable(notify=True)
+        items = [("现在就出发.先导片.S04E01.mkv", "/dl/a/先导片.S04E01.mkv")]
+        self._plan(FakeMedia(), items, download_hash="hash-a")
+        self._plan(FakeMedia(), items, download_hash="hash-b")
+        self.assertEqual(len(self.plugin.sent_messages), 1)
+        self.assertEqual(self.plugin.get_data("stats")["total_skipped"], 1)
+
+    def test_notify_dedupe_survives_plugin_reload(self):
+        """通知去重台账落盘：插件重载（内存清空）后同一文件不再重复通知。"""
+        self._enable(notify=True)
+        items = [("现在就出发.先导片.S04E01.mkv", "/dl/x/先导片.S04E01.mkv")]
+        self._plan(FakeMedia(), items, download_hash="hash-reload")
+        self.assertEqual(len(self.plugin.sent_messages), 1)
+
+        reloaded = VarietyGuard()
+        for key, value in (self.plugin.get_data() or {}).items():
+            reloaded.save_data(key, value)
+        reloaded._notified_files = reloaded._load_notified_files()
+        # 模拟重载后的同一插件实例：内存台账从插件数据恢复，而不是空表
+        self.plugin._notified_files = reloaded._notified_files
+        self._plan(FakeMedia(), items, download_hash="hash-other")
+        self.assertEqual(len(self.plugin.sent_messages), 1)
+        self.assertEqual(self.plugin.get_data("stats")["total_skipped"], 1)
+
+    def test_batch_lists_only_files_not_notified_before(self):
+        """同一批次混有已通知文件时，只列出真正的新文件，并说明忽略数量。"""
+        self._enable(notify=True)
+        old = ("现在就出发.先导片.S04E01.mkv", "/dl/a/先导片.S04E01.mkv")
+        self._plan(FakeMedia(), [old], download_hash="hash-old")
+        self._plan(
+            FakeMedia(),
+            [old, ("现在就出发.纯享.S04E02.mkv", "/dl/b/纯享.S04E02.mkv")],
+            download_hash="hash-new",
+        )
+        self.assertEqual(len(self.plugin.sent_messages), 2)
+        latest = self.plugin.sent_messages[1]
+        self.assertNotIn("S04E01", latest["text"])
+        self.assertIn("S04E02", latest["text"])
+        self.assertIn("1 个同一文件", latest["text"])
 
     def test_repeated_scan_does_not_notify_twice(self):
         """同一批次重复扫描（文件集合相同）不重复通知、不重复计数。"""
@@ -1189,11 +1231,75 @@ class VarietyGuardTestCase(unittest.TestCase):
         self.assertNotIn("旧词", record["removed"])
         self.assertEqual(record["desired"], "|".join(self.plugin._exclude_keywords))
 
-    def test_rule_sync_only_writes_strong_words(self):
-        """歧义词不写进规则：规则层无法表达「带集号保留」。"""
+    def test_rule_sync_only_writes_strong_words_when_keep_numbered_on(self):
+        """开关开启：歧义词不写进规则（规则层无法表达「带集号保留」）。"""
         stub_rules.RULES[:] = [{"id": "RULE4", "name": "排除综艺非正片", "exclude": ""}]
         stub_configuration.SERVICE.writes.clear()
-        self._enable(enabled=False, sync_rule_id="RULE4", exclude_keywords=None)
+        self._enable(
+            enabled=False,
+            sync_rule_id="RULE4",
+            exclude_keywords=None,
+            keep_numbered=True,
+        )
+        asyncio.run(self.plugin._sync_rule_keywords())
+        _key, value = stub_configuration.SERVICE.writes[0]
+        mirror = next(rule for rule in value if rule["id"] == "RULE4")["exclude"]
+        for word in self.plugin._ambiguous_keywords:
+            self.assertNotIn(word, mirror)
+        for word in self.plugin._exclude_keywords:
+            self.assertIn(word, mirror)
+        record = self.plugin.get_data("rule_sync")
+        self.assertTrue(record["keep_numbered"])
+        self.assertEqual(record["ambiguous_count"], 0)
+
+    def test_rule_sync_writes_ambiguous_when_keep_numbered_off(self):
+        """开关关闭：歧义词随强词一起写进规则（退回旧行为）。"""
+        stub_rules.RULES[:] = [{"id": "RULE4", "name": "排除综艺非正片", "exclude": ""}]
+        stub_configuration.SERVICE.writes.clear()
+        self._enable(
+            enabled=False,
+            sync_rule_id="RULE4",
+            exclude_keywords=None,
+            keep_numbered=False,
+        )
+        asyncio.run(self.plugin._sync_rule_keywords())
+        _key, value = stub_configuration.SERVICE.writes[0]
+        mirror = next(rule for rule in value if rule["id"] == "RULE4")["exclude"]
+        for word in self.plugin._ambiguous_keywords:
+            self.assertIn(word, mirror)
+        for word in self.plugin._exclude_keywords:
+            self.assertIn(word, mirror)
+        record = self.plugin.get_data("rule_sync")
+        self.assertFalse(record["keep_numbered"])
+        self.assertEqual(record["ambiguous_count"], len(self.plugin._ambiguous_keywords))
+        self.assertEqual(
+            record["count"],
+            len(self.plugin._exclude_keywords) + len(self.plugin._ambiguous_keywords),
+        )
+
+    def test_rule_sync_removes_previous_ambiguous_after_switch_on(self):
+        """从「关闭集号保留」切到「开启」：清掉上次同步进去的歧义词。"""
+        stub_rules.RULES[:] = [{"id": "RULE4", "name": "排除综艺非正片", "exclude": ""}]
+        stub_configuration.SERVICE.writes.clear()
+        self._enable(
+            enabled=False,
+            sync_rule_id="RULE4",
+            exclude_keywords=None,
+            keep_numbered=False,
+        )
+        asyncio.run(self.plugin._sync_rule_keywords())
+        _key, value = stub_configuration.SERVICE.writes[0]
+        first_mirror = next(rule for rule in value if rule["id"] == "RULE4")["exclude"]
+        stub_rules.RULES[:] = [
+            {"id": "RULE4", "name": "排除综艺非正片", "exclude": first_mirror}
+        ]
+        stub_configuration.SERVICE.writes.clear()
+        self._enable(
+            enabled=False,
+            sync_rule_id="RULE4",
+            exclude_keywords=None,
+            keep_numbered=True,
+        )
         asyncio.run(self.plugin._sync_rule_keywords())
         _key, value = stub_configuration.SERVICE.writes[0]
         mirror = next(rule for rule in value if rule["id"] == "RULE4")["exclude"]
