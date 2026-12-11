@@ -311,10 +311,12 @@ DATA_KEY_PATCH_ALERT = "patch_alert"
 BATCH_NOTIFY_DEBOUNCE_SECONDS = 120
 # 汇总最长等待：包太大时也不无限延后
 BATCH_NOTIFY_MAX_HOLD_SECONDS = 900
-# 通知去重：同一个文件在此时长内只进入一次通知。
+# 通知去重：同一个文件名只进入一次通知。
 # 去重维度是「文件名」而不是种子 hash —— 同一整季包被多个站点重复下载时（hash 不同、
 # 文件名相同）也只通知一次；台账持久化在插件数据里，插件重载后仍然有效。
-NOTIFY_DEDUPE_TTL_SECONDS = 6 * 3600
+# 0 表示永不过期：被跳过的文件按设计留在下载目录，整理计划会反复重扫同一批文件；
+# 若按时间过期，同一批文件会周期性再次通知（1.5.0 曾每 6 小时推一条同样的汇总）。
+NOTIFY_DEDUPE_TTL_SECONDS = 0
 # 通知去重台账的条数上限（超出时丢弃最旧记录，避免插件数据无限膨胀）
 NOTIFY_DEDUPE_MAX_ENTRIES = 5000
 
@@ -989,7 +991,7 @@ class VarietyGuard(_PluginBase):
             self._flush_batch(key)
 
     def _load_notified_files(self) -> Dict[str, float]:
-        """从插件数据加载通知去重台账，并丢弃已过期的记录。"""
+        """从插件数据加载通知去重台账；TTL 为 0 时永久保留，否则丢弃已过期记录。"""
         try:
             raw = self.get_data(DATA_KEY_NOTIFIED_FILES)
         except Exception as err:  # pragma: no cover - 读失败不得影响过滤
@@ -1005,16 +1007,20 @@ class VarietyGuard(_PluginBase):
                 timestamp = float(stamp)
             except (TypeError, ValueError):
                 continue
-            if name and now - timestamp <= NOTIFY_DEDUPE_TTL_SECONDS:
+            if name and (
+                NOTIFY_DEDUPE_TTL_SECONDS <= 0
+                or now - timestamp <= NOTIFY_DEDUPE_TTL_SECONDS
+            ):
                 ledger[str(name)] = timestamp
         return ledger
 
     def _prune_notified_files(self, now: float) -> Dict[str, float]:
-        """清理过期去重记录；超过条数上限时只保留最新的那一批。"""
+        """清理去重记录；TTL 为 0 时只受条数上限约束，否则丢弃过期记录。"""
         alive = {
             name: stamp
             for name, stamp in self._notified_files.items()
-            if now - stamp <= NOTIFY_DEDUPE_TTL_SECONDS
+            if NOTIFY_DEDUPE_TTL_SECONDS <= 0
+            or now - stamp <= NOTIFY_DEDUPE_TTL_SECONDS
         }
         if len(alive) > NOTIFY_DEDUPE_MAX_ENTRIES:
             newest = sorted(alive.items(), key=lambda item: item[1], reverse=True)
@@ -1028,9 +1034,14 @@ class VarietyGuard(_PluginBase):
         return f"dry:{name}" if dry_run else name
 
     def _recently_notified(self, name: str, now: float, dry_run: bool) -> bool:
-        """判断该文件是否仍在通知去重窗口内。"""
+        """判断该文件是否已在通知台账内（TTL 为 0 表示永久去重）。"""
         stamp = self._notified_files.get(self._notify_ledger_key(name, dry_run))
-        return stamp is not None and now - stamp <= NOTIFY_DEDUPE_TTL_SECONDS
+        if stamp is None:
+            return False
+        return (
+            NOTIFY_DEDUPE_TTL_SECONDS <= 0
+            or now - stamp <= NOTIFY_DEDUPE_TTL_SECONDS
+        )
 
     def _remember_notified(self, names: Iterable[str], now: float, dry_run: bool) -> None:
         """把本次真正进入通知的文件写入去重台账并持久化。"""
@@ -1070,7 +1081,7 @@ class VarietyGuard(_PluginBase):
             ]
             if not fresh:
                 logger.debug(
-                    "【综艺正片守卫】%s 同批文件已在通知去重窗口内通知过，跳过重复通知",
+                    "【综艺正片守卫】%s 同批文件已在通知去重台账内通知过，跳过重复通知",
                     key,
                 )
                 return
@@ -1292,19 +1303,22 @@ class VarietyGuard(_PluginBase):
         普通跳过遵守 ``notify`` 开关；**本批次一个正片都没保留时强制发送**——这种情形
         会让片库缺内容，不能因为开关关闭而无声无息。措辞只描述本批次事实，不夸大成
         「整季」结论：宿主逐文件调用时，汇总窗口内看不到后续文件。``ignored`` 是
-        本次因命中通知去重窗口而未重复列出的文件数（只在正文补一句说明）。
+        本次因命中通知去重台账而未重复列出的文件数（只在正文补一句说明）。
         """
         if not skipped or not (self._notify or full_skip):
             return
         try:
             lines = [f"- {name}（命中：{keyword}）" for name, keyword in skipped[:10]]
             more = f"\n…另有 {len(skipped) - 10} 个文件" if len(skipped) > 10 else ""
-            dedupe_note = (
-                f"\n（另有 {ignored} 个同一文件已在 {NOTIFY_DEDUPE_TTL_SECONDS // 3600} 小时"
-                "内通知过，未重复列出。）"
-                if ignored > 0
-                else ""
-            )
+            if ignored <= 0:
+                dedupe_note = ""
+            elif NOTIFY_DEDUPE_TTL_SECONDS <= 0:
+                dedupe_note = f"\n（另有 {ignored} 个同一文件此前已通知过，未重复列出。）"
+            else:
+                dedupe_note = (
+                    f"\n（另有 {ignored} 个同一文件已在 "
+                    f"{NOTIFY_DEDUPE_TTL_SECONDS // 3600} 小时内通知过，未重复列出。）"
+                )
             if full_skip:
                 title_text = f"【综艺正片守卫】本批次 {len(skipped)} 个候选均为非正片，已跳过"
                 head = (
@@ -1680,7 +1694,7 @@ class VarietyGuard(_PluginBase):
             f"试运行命中：{stats.get('total_dry_run_hits') or 0} 个文件\n"
             f"歧义词因集号保留：{stats.get('kept_numbered') or 0} 个文件（{numbered_detail}）\n"
             f"通知去重台账：{len(self._notified_files)} 个文件"
-            f"（{NOTIFY_DEDUPE_TTL_SECONDS // 3600} 小时窗口，跨种子与插件重载生效）\n"
+            f"（同一文件名只通知一次，长期有效；跨种子与插件重载生效）\n"
             f"{full_skip_line}\n"
             f"最近执行：{stats.get('last_run') or '无'}\n"
             f"关键词命中：{detail}"

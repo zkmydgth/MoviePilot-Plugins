@@ -14,6 +14,7 @@
 import asyncio
 import json
 import re
+import time
 import unittest
 from types import SimpleNamespace
 
@@ -451,6 +452,38 @@ class VarietyGuardTestCase(unittest.TestCase):
         items = [("现在就出发.先导片.S04E01.mkv", "/dl/x/先导片.mkv")]
         self._plan(FakeMedia(), items, download_hash="hash-repeat")
         self._plan(FakeMedia(), items, download_hash="hash-repeat")
+        self.assertEqual(len(self.plugin.sent_messages), 1)
+        self.assertEqual(self.plugin.get_data("stats")["total_skipped"], 1)
+
+    def test_notify_dedupe_lasts_across_former_ttl_window(self):
+        """去重台账长期有效：超过原 6 小时窗口后同一文件不再重复通知。"""
+        self._enable(notify=True)
+        items = [("现在就出发.先导片.S04E01.mkv", "/dl/x/先导片.S04E01.mkv")]
+        self._plan(FakeMedia(), items, download_hash="hash-t0")
+        self.assertEqual(len(self.plugin.sent_messages), 1)
+
+        # 把台账时间戳回拨 7 天：旧实现的 6 小时窗口此时已经过期
+        stamps = {key: time.time() - 7 * 86400 for key in self.plugin._notified_files}
+        self.plugin.save_data("notified_files", {"items": stamps})
+        self.plugin._notified_files = self.plugin._load_notified_files()
+
+        self._plan(FakeMedia(), items, download_hash="hash-t1")
+        self.assertEqual(len(self.plugin.sent_messages), 1)
+        self.assertEqual(self.plugin.get_data("stats")["total_skipped"], 1)
+
+    def test_full_skip_forced_notice_is_deduped_long_term(self):
+        """全跳过强制提醒同样走长期台账：同一文件不会反复强制推送。"""
+        self._enable()
+        items = [("现在就出发.先导片.S04E01.mkv", "/dl/x/先导片.S04E01.mkv")]
+        self._plan(FakeMedia(), items, download_hash="hash-full-1")
+        self.assertEqual(len(self.plugin.sent_messages), 1)
+        self.assertIn("均为非正片", self.plugin.sent_messages[0]["title"])
+
+        stamps = {key: time.time() - 7 * 86400 for key in self.plugin._notified_files}
+        self.plugin.save_data("notified_files", {"items": stamps})
+        self.plugin._notified_files = self.plugin._load_notified_files()
+
+        self._plan(FakeMedia(), items, download_hash="hash-full-2")
         self.assertEqual(len(self.plugin.sent_messages), 1)
         self.assertEqual(self.plugin.get_data("stats")["total_skipped"], 1)
 
