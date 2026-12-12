@@ -27,15 +27,20 @@ from effectsubtitlewatch import (  # noqa: E402
     _format_size,
     _group_candidates,
     _is_due,
+    _meta_specs,
+    _normalize_effect,
     _normalize_title,
     _next_due_at,
     _parse_site_ids,
     _parse_state_time,
     _parse_title,
+    _promo_text,
     _prune_seen,
     _season_episode_text,
+    _seed_text,
     _short,
     _split_terms,
+    _to_count,
 )
 
 
@@ -58,6 +63,13 @@ def _item(site_id: int, name: str, title: str, size: int, pri: int = 1, **kwargs
         "page_url": kwargs.get("page_url", f"https://example.com/{site_id}"),
         "labels": kwargs.get("labels", ["特效"]),
         "category": kwargs.get("category", "电影"),
+        "seeders": kwargs.get("seeders", 0),
+        "peers": kwargs.get("peers", 0),
+        "download_factor": kwargs.get("download_factor", None),
+        "upload_factor": kwargs.get("upload_factor", None),
+        "volume": kwargs.get("volume", ""),
+        "free_diff": kwargs.get("free_diff", ""),
+        "hr": kwargs.get("hr", False),
     }
     return payload
 
@@ -142,6 +154,148 @@ def test_parse_title_team_fallbacks() -> None:
 def test_parse_title_quality_fallback() -> None:
     """解析器缺失时用正则兜底画质。"""
     assert _parse_title("Moana 2026 2160p TrueHD7.1")["quality"] == "2160p"
+
+
+def test_meta_specs_dedupes_bit_depth() -> None:
+    """宿主把位深并入 video_encode 时，编码字段不再重复显示位深。"""
+    class _FakeMeta:
+        resource_team = "CHD"
+        resource_type = "BluRay REMUX"
+        resource_effect = None
+        resource_pix = "2160p"
+        video_encode = "x264 10bit"
+        video_bit = "10bit"
+        audio_encode = "DTS-HD MA 5.1"
+        web_source = None
+        fps = None
+        edition = "BluRay REMUX"
+
+    specs = _meta_specs(_FakeMeta())
+    assert specs["bit"] == ""
+    assert specs["video"] == "x264 10bit"
+    assert specs["quality"] == "2160p BluRay REMUX"
+
+
+def test_normalize_effect_unifies_dv() -> None:
+    """DV 与 DoVi 统一写法并去重。"""
+    assert _normalize_effect("DV HDR10") == "DoVi HDR10"
+    assert _normalize_effect("DoVi DV") == "DoVi"
+
+
+def test_parse_title_extracts_version_and_specs() -> None:
+    """版本（IMAX/巨幕）、来源、平台、编码、音轨与位深都要解析出来。"""
+    parsed = _parse_title("Oppenheimer.2023.IMAX.2160p.WEB-DL.NF.x265.DDP5.1.Atmos-CHD")
+    assert parsed["version"] == "IMAX"
+    assert parsed["source"] == "WEB-DL"
+    assert parsed["web"] == "Netflix"
+    assert parsed["pix"] == "2160p"
+    assert parsed["video"] == "x265"
+    assert parsed["audio"] == "DDP 5.1 Atmos"
+
+    remux = _parse_title("Dune.2024.2160p.BluRay.REMUX.x264.10bit.DTS-HD.MA.5.1-ADE")
+    assert remux["source"] == "BluRay REMUX"
+    assert remux["video"] == "x264"
+    assert remux["bit"] == "10bit"
+    assert remux["audio"] == "DTS-HD MA 5.1"
+    assert remux["web"] == ""
+
+    china = _parse_title("奥本海默.2023.巨幕版.2160p.WEB-DL.H265.DV.DDP5.1-CMCT")
+    assert china["version"] == "IMAX"
+    assert china["effect"] == "DoVi"
+
+
+def test_notify_specs_include_version_source_and_codec() -> None:
+    """通知规格行要带版本、来源平台、编码、音轨与大小。"""
+    plugin = EffectSubtitleWatch()
+    plugin._notify_enabled = True
+    plugin._max_items = 10
+    grouped = _group_candidates(
+        [
+            _item(
+                14,
+                "站点甲",
+                "Oppenheimer.2023.IMAX.2160p.WEB-DL.NF.x265.DDP5.1.Atmos-CHD",
+                100,
+                labels=[],
+                page_url="https://a/1",
+            )
+        ]
+    )
+    entry = next(iter(grouped.values()))
+    plugin._notify_new([entry], [], 0)
+    text = plugin.messages[0]["text"]
+    assert "版本：IMAX" in text
+    assert "来源：WEB-DL（Netflix）" in text
+    assert "画质：2160p" in text
+    assert "编码：x265" in text
+    assert "音轨：DDP 5.1 Atmos" in text
+    assert "大小：" in text
+
+
+def test_build_recent_includes_spec_line() -> None:
+    """详情页最近命中同样保留规格行。"""
+    grouped = _group_candidates(
+        [_item(14, "站点甲", "Oppenheimer.2023.IMAX.2160p.WEB-DL.NF.x265-CHD", 100, labels=[])]
+    )
+    entry = next(iter(grouped.values()))
+    recent = _build_recent({entry["fp"]: entry}, {})
+    assert "版本：IMAX" in recent[0]["spec"]
+    assert "来源：WEB-DL（Netflix）" in recent[0]["spec"]
+
+
+def test_promo_text_variants() -> None:
+    """促销按倍率与站点文本生成：免费、50%、倍率与剩余时间。"""
+    assert _promo_text({"download_factor": 0}) == "免费"
+    assert _promo_text({"download_factor": 0.5}) == "50%"
+    assert _promo_text({"download_factor": 0, "upload_factor": 2}) == "免费 2X"
+    assert _promo_text({"volume": "免费", "free_diff": "2天"}) == "免费（剩 2天）"
+    assert _promo_text({}) == ""
+    assert _to_count("12") == 12
+    assert _to_count(None) == 0
+
+
+def test_group_keeps_best_promo_and_seeders() -> None:
+    """跨站合并取最优惠促销与最大做种数，并保留 HR 标记。"""
+    grouped = _group_candidates(
+        [
+            _item(14, "站点甲", "Moana 2026 2160p", 100, seeders=3, download_factor=0.5, hr=True),
+            _item(9, "站点乙", "Moana 2026 2160p", 100, pri=2, seeders=42, download_factor=0),
+        ]
+    )
+    entry = next(iter(grouped.values()))
+    assert entry["promo"] == "免费"
+    assert entry["seeders"] == 42
+    assert entry["hr"] is True
+    assert _seed_text(entry) == "做种 42·下载 0"
+
+
+def test_notify_includes_promo_seeders_and_hr() -> None:
+    """通知里要带促销、做种/下载人数与 HR 标记。"""
+    plugin = EffectSubtitleWatch()
+    plugin._notify_enabled = True
+    plugin._max_items = 10
+    grouped = _group_candidates(
+        [
+            _item(
+                14,
+                "站点甲",
+                "Moana 2026 2160p",
+                100,
+                labels=[],
+                seeders=12,
+                peers=3,
+                download_factor=0,
+                free_diff="1天23时",
+                hr=True,
+            )
+        ]
+    )
+    entry = next(iter(grouped.values()))
+    plugin._notify_new([entry], [], 0)
+    text = plugin.messages[0]["text"]
+    assert "促销：免费（剩 1天23时）" in text
+    assert "做种 12·下载 3" in text
+    assert "HR" in text
 
 
 def test_group_candidates_merges_cross_site() -> None:
@@ -312,6 +466,42 @@ def test_get_page_handles_empty_state() -> None:
     plugin._state = {"items": {}, "recent": [], "baseline_done": False}
     page = plugin.get_page()
     assert page and page[0]["component"] == "VAlert"
+
+
+def test_get_page_renders_spec_with_legacy_fallback() -> None:
+    """详情页优先渲染规格行，旧状态没有 spec 时回退到画质。"""
+    plugin = EffectSubtitleWatch()
+    plugin._state = {
+        "items": {},
+        "baseline_done": True,
+        "last_run": "2026-12-12 10:00:00",
+        "recent": [
+            {
+                "title": "沙丘2（2024）",
+                "team": "ADE",
+                "quality": "2160p WEB-DL",
+                "spec": "版本：IMAX ｜ 来源：WEB-DL（Netflix）",
+                "size": "50.0 GB",
+                "pubdate": "2026-12-12",
+                "sites": ["高清杜比"],
+                "link": "",
+                "raw": "",
+            },
+            {
+                "title": "旧记录",
+                "team": "CHD",
+                "quality": "2160p BluRay",
+                "size": "10.0 GB",
+                "pubdate": "2026-01-01",
+                "sites": ["观众"],
+                "link": "",
+                "raw": "",
+            },
+        ],
+    }
+    text = "\n".join(block["props"].get("text", "") for block in plugin.get_page() or [])
+    assert "版本：IMAX ｜ 来源：WEB-DL（Netflix）" in text
+    assert "画质：2160p BluRay" in text
 
 
 def test_notify_new_includes_team_and_sites() -> None:
