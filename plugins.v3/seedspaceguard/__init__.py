@@ -129,6 +129,10 @@ SITE_DELETED_PATTERNS: tuple = (
     "torrent deleted by",
     "已被删除",
     "种子不存在",
+    # 可乐PT（2026-12-12 实测）：站点删除/拒绝种子后，tracker 公告只回
+    # 「torrent review not approved (retry in 120s)」，种子仍留在下载器里
+    # 做无效做种；错误码 2、无任何 Success 公告，符合站点删种判定前提。
+    "torrent review not approved",
 )
 
 
