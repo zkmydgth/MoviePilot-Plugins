@@ -326,6 +326,67 @@ class DoubanScoreWatchTestCase(unittest.TestCase):
         auto, _pool, _note = self.plugin._resolve_candidates(entry, candidates, FakeClient(), 2)
         self.assertNotEqual((auto or {}).get("douban_id"), "1")
 
+    def test_select_missing_current_season_does_not_bind_old(self):
+        """订阅 S3 但豆瓣暂无第 3 季条目时，不能自动绑到第一/第二季条目。"""
+        result = select_candidates(
+            [
+                {"douban_id": "36540857", "title": "喜人奇妙夜", "year": "2024"},
+                {"douban_id": "37388213", "title": "喜人奇妙夜2", "year": "2025"},
+            ],
+            "喜人奇妙夜",
+            "2024",
+            3,
+        )
+        self.assertIsNone(result["auto"])
+        self.assertEqual(result["candidates"], [])
+        self.assertIn("暂无第3季", result["reason"])
+
+    def test_resolve_missing_current_season_does_not_bind_old(self):
+        """插件解析同样不能在缺第 3 季条目时绑旧季。"""
+        entry = self._entry(
+            title="喜人奇妙夜",
+            year="2024",
+            seasons=[3],
+            total_episode=10,
+            lack_episode=8,
+        )
+        candidates = [
+            {"douban_id": "36540857", "title": "喜人奇妙夜", "year": "2024"},
+            {"douban_id": "37388213", "title": "喜人奇妙夜2", "year": "2025"},
+        ]
+        auto, pool, note = self.plugin._resolve_candidates(entry, candidates, FakeClient(), 3)
+        self.assertIsNone(auto)
+        self.assertEqual(pool, [])
+        self.assertIn("暂无第3季", note)
+
+    def test_resolve_binds_current_season_when_present(self):
+        """豆瓣补上第 3 季条目后应绑该季，而不是第一季。"""
+        entry = self._entry(
+            title="喜人奇妙夜",
+            year="2024",
+            seasons=[3],
+            total_episode=10,
+            lack_episode=8,
+        )
+        candidates = [
+            {"douban_id": "36540857", "title": "喜人奇妙夜", "year": "2024"},
+            {"douban_id": "37388213", "title": "喜人奇妙夜2", "year": "2025"},
+            {"douban_id": "38645712", "title": "喜人奇妙夜3", "year": "2026"},
+        ]
+
+        class SeasonClient:
+            """为候选补 10 集详情的客户端替身。"""
+
+            def detail(self, douban_id, media_type):
+                """返回候选集数。"""
+                del douban_id, media_type
+                return {"episodes": 10}
+
+        auto, _pool, note = self.plugin._resolve_candidates(entry, candidates, SeasonClient(), 3)
+        self.assertIsNotNone(auto)
+        self.assertEqual(auto["douban_id"], "38645712")
+        self.assertIn("第3季命中", note)
+
     def test_migration_drops_wrong_season_binding(self):
         """迁移会解绑单季订阅里绑错的其它季。"""
         entry = self._entry(
@@ -337,6 +398,28 @@ class DoubanScoreWatchTestCase(unittest.TestCase):
         self.plugin._migrate_season_bindings()
         self.assertEqual(entry["bindings"], [])
         self.assertEqual(entry["status"], "pending")
+
+    def test_migration_drops_old_season_binding_for_later_season(self):
+        """迁移解绑单季 S3 里绑到无季标记、年份偏早的第一季条目。"""
+        entry = self._entry(
+            title="喜人奇妙夜",
+            year="2024",
+            seasons=[3],
+            status="scored",
+            bindings=[
+                self._binding(douban_id="36540857", title="喜人奇妙夜", year="2024")
+            ],
+        )
+        self.plugin._state = {
+            "entries": {entry["key"]: entry},
+            "pending_notices": [],
+            "season_migrated_v1": True,
+            "episode_migrated_v1": True,
+        }
+        self.plugin._migrate_season_bindings()
+        self.assertEqual(entry["bindings"], [])
+        self.assertEqual(entry["status"], "pending")
+        self.assertTrue(self.plugin._state.get("season_migrated_v3"))
 
     # A4. 集数区间落位（长篇动画）
     def test_episode_slot_picks_year_arc(self):

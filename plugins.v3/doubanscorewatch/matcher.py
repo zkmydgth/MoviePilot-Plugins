@@ -189,6 +189,54 @@ def title_matches(candidate_title: Any, titles: List[str]) -> bool:
     return any(title_related(candidate_title, item) for item in titles)
 
 
+def narrow_by_season_year(
+    candidates: List[Dict[str, Any]],
+    title: str,
+    year: Any,
+    season: Optional[int] = None,
+    aliases: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    单季订阅第 2 季及以后时，过滤掉明显属于前几季的同名条目。
+
+    订阅的 year 是整剧首播年，而豆瓣条目年份是该条目首播年。豆瓣按季拆分时
+    同一基名下会有多条候选，旧季条目会因「标题完全一致 + 年份接近」被误判成
+    唯一命中。这里以「整剧首播年 + 季号 - 1」为下界过滤，年份未知的条目保留。
+    收窄后为空表示豆瓣还没有当季条目，调用方不能退回原候选去绑旧季。
+
+    :param candidates: 豆瓣候选条目
+    :param title: 订阅标题
+    :param year: 订阅年份（整剧首播年）
+    :param season: 订阅季号
+    :param aliases: 订阅媒体的别名（TMDB 译名）
+    :return: 收窄后的候选；不适用时原样返回
+    """
+    if season is None or len(candidates) < 2:
+        return candidates
+    try:
+        wanted_season = int(season)
+        base_year = int(str(year or "").strip())
+    except (TypeError, ValueError):
+        return candidates
+    if wanted_season < 2:
+        return candidates
+    pool = title_pool(title, aliases)
+    siblings = [item for item in candidates if title_matches(item.get("title"), pool)]
+    if len(siblings) < 2:
+        return candidates
+    floor = base_year + wanted_season - 1
+    kept: List[Dict[str, Any]] = []
+    for item in candidates:
+        try:
+            item_year = int(str(item.get("year") or "").strip())
+        except (TypeError, ValueError):
+            kept.append(item)
+            continue
+        if item_year >= floor:
+            kept.append(item)
+    return kept
+
+
 def select_candidates(
     candidates: List[Dict[str, Any]],
     title: str,
@@ -225,6 +273,16 @@ def select_candidates(
             wanted_season = int(season)
         except (TypeError, ValueError):
             wanted_season = None
+    # 豆瓣按季拆分时，先去掉明显属于前几季的同名条目；全部被过滤说明
+    # 豆瓣还没有该季条目，此时绝不能回退去绑整剧/旧季条目
+    narrowed = narrow_by_season_year(candidates, title, year, wanted_season, aliases)
+    if candidates and not narrowed:
+        return {
+            "auto": None,
+            "candidates": [],
+            "reason": f"豆瓣暂无第{wanted_season}季条目，未绑定旧季条目",
+        }
+    candidates = narrowed
     whole = [item for item in candidates if season_marker(item.get("title")) is None]
     if wanted_season and wanted_season > 0:
         same = [
@@ -236,8 +294,11 @@ def select_candidates(
         if len(same) == 1:
             candidate = same[0]
             note = f"第{wanted_season}季唯一命中"
-            if normalize_title(candidate.get("title")) != normalized:
+            candidate_norm = normalize_title(candidate.get("title"))
+            if candidate_norm in alias_norms:
                 note = f"{note}（别名「{candidate.get('title')}」）"
+            elif candidate_norm != normalized:
+                note = f"{note}（{candidate.get('title')}）"
             return {"auto": candidate, "candidates": [], "reason": note}
         if len(same) > 1:
             return {

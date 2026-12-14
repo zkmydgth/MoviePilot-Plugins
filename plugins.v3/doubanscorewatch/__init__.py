@@ -24,6 +24,7 @@ from .douban_api import DoubanScoreClient
 from .matcher import (
     build_ai_messages,
     episode_slot,
+    narrow_by_season_year,
     normalize_title,
     parse_ai_bindings,
     season_marker,
@@ -1384,7 +1385,9 @@ class DoubanScoreWatch(_PluginBase):
                 entry["ai_suggestions"] = suggestions
         # 搜不到条目也算未匹配：页面要能看到并手动处理，而不是误显示成「待开分」
         entry["status"] = "unmatched"
-        entry["match_reason"] = "豆瓣未搜到条目" if not pool else f"{len(pool)} 个候选待确认"
+        entry["match_reason"] = (
+            f"{len(pool)} 个候选待确认" if pool else (note or "豆瓣未搜到条目")
+        )
         entry["last_check"] = datetime.now().strftime("%Y-%m-%d %H:%M")
         self._defer_match(entry)
         return False
@@ -1462,7 +1465,11 @@ class DoubanScoreWatch(_PluginBase):
         if not candidates:
             return None, [], "豆瓣未搜到条目"
         titles = title_pool(entry.get("title"), aliases)
-        candidates = self._narrow_by_season_year(entry, candidates, wanted_season, titles)
+        narrowed = self._narrow_by_season_year(entry, candidates, wanted_season, titles)
+        if candidates and not narrowed:
+            # 同名条目都早于当季：豆瓣还没有该季条目，不能退回绑旧季
+            return None, [], f"豆瓣暂无第{wanted_season}季条目，未绑定旧季条目"
+        candidates = narrowed
         current_episode = self._current_episode(entry)
         # 没有集数信息时退回纯标题/年份匹配
         if not current_episode:
@@ -1523,34 +1530,23 @@ class DoubanScoreWatch(_PluginBase):
         订阅里的 year 是整剧首播年，而豆瓣条目年份是该条目首播年。同一基名下
         存在多条候选时，早于「整剧首播年 + 季号 - 1」的条目基本是前几季，
         保留它们会让「标题完全一致 + 年份接近」的旧季条目被误判为唯一命中。
+        收窄后为空表示豆瓣还没有当季条目，上层据此停止绑定，而不是退回旧季。
 
         :param entry: 追踪条目
         :param candidates: 豆瓣候选
         :param wanted_season: 单季订阅的季号
         :param titles: 待比对标题池（订阅标题与别名），缺省只用订阅标题
-        :return: 收窄后的候选；无法判断或收窄后为空时返回原候选
+        :return: 收窄后的候选；条件不适用时原样返回，收窄后可能为空列表
         """
         if not wanted_season or wanted_season < 2 or len(candidates) < 2:
             return candidates
-        try:
-            base_year = int(str(entry.get("year") or "").strip())
-        except (TypeError, ValueError):
-            return candidates
-        pool = titles or title_pool(entry.get("title"))
-        siblings = [item for item in candidates if title_matches(item.get("title"), pool)]
-        if len(siblings) < 2:
-            return candidates
-        floor = base_year + wanted_season - 1
-        kept: List[Dict[str, Any]] = []
-        for item in candidates:
-            try:
-                year = int(str(item.get("year") or "").strip())
-            except (TypeError, ValueError):
-                kept.append(item)
-                continue
-            if year >= floor:
-                kept.append(item)
-        return kept or candidates
+        return narrow_by_season_year(
+            candidates,
+            str(entry.get("title") or ""),
+            entry.get("year"),
+            wanted_season,
+            titles,
+        )
 
     def _current_episode(self, entry: Dict[str, Any]) -> int:
         """
@@ -2099,6 +2095,8 @@ class DoubanScoreWatch(_PluginBase):
         v1：单季订阅且季号大于 1 时，绑定标题不带该季标记（或是别的季）的一律解绑。
         v2：单季订阅（S1）却绑到带「第X季 / 年番X」标记的条目时也解绑，
             让下一轮按累计集数区间重新落位（长篇动画常见这种拆分）。
+        v3：单季第 2 季及以后却绑到无季标记、年份早于当季的同名条目时解绑，
+            对应「订阅时豆瓣还没有该季条目，先错绑到第一季」的情况。
         """
         state = self._state or {}
         # 旧版本会把已退订条目留在 state 里，这里一次性清掉
@@ -2142,6 +2140,38 @@ class DoubanScoreWatch(_PluginBase):
                     if not kept:
                         entry["status"] = "pending"
             state["episode_migrated_v1"] = True
+        if not state.get("season_migrated_v3"):
+            for entry in (state.get("entries") or {}).values():
+                seasons = entry.get("seasons") or []
+                if len(seasons) != 1:
+                    continue
+                wanted = seasons[0]
+                if not isinstance(wanted, int) or wanted < 2:
+                    continue
+                try:
+                    floor = int(str(entry.get("year") or "").strip()) + wanted - 1
+                except (TypeError, ValueError):
+                    continue
+                bindings = entry.get("bindings") or []
+                kept = []
+                for binding in bindings:
+                    if season_marker(binding.get("title") or "") is not None:
+                        kept.append(binding)
+                        continue
+                    try:
+                        binding_year = int(str(binding.get("year") or "").strip())
+                    except (TypeError, ValueError):
+                        kept.append(binding)
+                        continue
+                    if binding_year >= floor:
+                        kept.append(binding)
+                if len(kept) != len(bindings):
+                    entry["bindings"] = kept
+                    entry["candidates"] = []
+                    entry["ai_suggestions"] = []
+                    if not kept:
+                        entry["status"] = "pending"
+            state["season_migrated_v3"] = True
         self._save_state(state)
 
     @staticmethod

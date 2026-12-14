@@ -107,9 +107,16 @@ MUTATIONS = [
     ),
     (
         "候选不校验标题相关",
-        "    related = [item for item in base if title_related(item.get(\"title\"), title)]",
+        "    related = [item for item in base if title_matches(item.get(\"title\"), titles)]",
         "    related = list(base)",
         TEST_NODE.format("test_same_year_unrelated_title_not_bound"),
+        "matcher.py",
+    ),
+    (
+        "缺当季条目回退旧季",
+        "    if candidates and not narrowed:",
+        "    if False and candidates and not narrowed:",
+        TEST_NODE.format("test_select_missing_current_season_does_not_bind_old"),
         "matcher.py",
     ),
     (
