@@ -259,5 +259,20 @@
       "v1.0.0": "初始版本：定时检查站点种子，命中“特效”后按严格指纹跨站去重并推送通知；通知含制作组；配置与详情页适配 iOS App。"
     },
     "v3": true
+  },
+  "NotifyLinkClean": {
+    "name": "通知去链接",
+    "description": "在发送前移除下载、入库、订阅通知末尾自动追加的「查看详情」链接，保留自定义富文本通知，不跳转 MP 详情页。",
+    "labels": "通知,工具",
+    "version": "1.0.0",
+    "release": true,
+    "icon": "notifylinkclean.png",
+    "author": "zkmydgth",
+    "system_version": ">=3.3.4",
+    "level": 1,
+    "history": {
+      "v1.0.0": "初始版本：按场景开关移除下载、入库、添加订阅、订阅完成四类通知的详情链接；JSON 配置，兼容 iOS App。"
+    },
+    "v3": true
   }
 }
