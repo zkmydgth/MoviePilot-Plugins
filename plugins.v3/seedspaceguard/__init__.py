@@ -25,6 +25,7 @@
 
 import asyncio
 import functools
+import html as html_lib
 import os
 import re
 import shutil
@@ -1492,17 +1493,21 @@ class SeedSpaceGuard(_PluginBase):
                     mtype=MessageType.Plugin,
                     title="保种空间守护",
                     text=text,
+                    rich_message=self._build_notify_rich(msg),
+                    rich_message_format="html",
                 )
             except Exception as err:
                 logger.error("【保种空间守护】发送通知失败：%s", err)
         return msg
 
-    def _build_notify_text(self, msg: str) -> str:
+    def _notify_detail_lines(self) -> List[str]:
         """
-        根据聚合计数构造通知正文：仅展示三类汇总数字，不罗列文件明细。
+        汇总本轮清理计数，生成通知里的逐行明细。
 
-        :param msg: 结果摘要（已含运行状态与释放量）
-        :return: 通知正文
+        明细只含汇总数字，不罗列被删文件路径；没有可展示的计数时返回空列表，
+        调用方据此决定是否追加计数区（纯文本不加空块，富文本不加多余分隔线）。
+
+        :return: 计数与告警行
         """
         s = getattr(self, "_clean_stats", {}) or {}
         has_count = (
@@ -1511,7 +1516,7 @@ class SeedSpaceGuard(_PluginBase):
             or s.get("dirs") or s.get("cancelled")
         )
         if not has_count:
-            return msg
+            return []
         prefix = "预计" if s.get("dry_run") else "共"
         lines = []
         if s.get("stalled"):
@@ -1532,7 +1537,44 @@ class SeedSpaceGuard(_PluginBase):
         if s.get("dirs"):
             # 空壳目录只删目录、不删文件，单独成行避免与「删除文件」混淆
             lines.append(f"{prefix}清理空壳目录：{s.get('dirs')} 个")
+        return lines
+
+    def _build_notify_text(self, msg: str) -> str:
+        """
+        根据聚合计数构造通知正文：仅展示三类汇总数字，不罗列文件明细。
+
+        :param msg: 结果摘要（已含运行状态与释放量）
+        :return: 通知正文
+        """
+        lines = self._notify_detail_lines()
+        if not lines:
+            return msg
         return msg + "\n" + "\n".join(lines)
+
+    def _build_notify_rich(self, msg: str) -> str:
+        """
+        构造与纯文本信息量一致的 HTML 富文本通知。
+
+        结构对齐「特效字幕监控」的推送：标题、摘要、分隔线、逐行计数；
+        告警与取消行加粗，其余为普通段落。动态文本统一做 HTML 转义，
+        避免摘要里的目录名、种子名带 ``<`` 或 ``&`` 时破坏排版。
+
+        :param msg: 结果摘要（与纯文本通知同一份内容）
+        :return: rich_message 的 HTML 文本
+        """
+        parts = [
+            f"<h3>🧹 {html_lib.escape('保种空间守护')}</h3>",
+            f"<p>{html_lib.escape(msg)}</p>",
+        ]
+        lines = self._notify_detail_lines()
+        if lines:
+            parts.append("<hr/>")
+            for line in lines:
+                if line.startswith("⚠️") or line.startswith("已按请求取消"):
+                    parts.append(f"<p><b>{html_lib.escape(line)}</b></p>")
+                else:
+                    parts.append(f"<p>{html_lib.escape(line)}</p>")
+        return "\n".join(parts)
 
     def _disk_free_bytes(self) -> Optional[int]:
         """

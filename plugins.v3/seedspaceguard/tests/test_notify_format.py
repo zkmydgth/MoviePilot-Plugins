@@ -152,6 +152,53 @@ class TestCleanStatsPopulated(_NotifyBase):
         self.assertEqual(self.plugin._clean_stats["files"], 1)
 
 
+class TestBuildNotifyRich(unittest.TestCase):
+    """_build_notify_rich 的结构契约：对齐特效字幕监控的 HTML 富文本。"""
+
+    def _plugin(self):
+        return SeedSpaceGuard()
+
+    def test_rich_has_heading_summary_and_counts(self):
+        """富文本包含标题、摘要、分隔线与逐行计数，且与纯文本信息一致。"""
+        p = self._plugin()
+        p._clean_stats = {"files": 12, "transfers": 8, "seeds": 3, "dry_run": False}
+        msg = "清理完成，停手时剩余 501GB"
+        rich = p._build_notify_rich(msg)
+        self.assertTrue(rich.startswith("<h3>"))
+        self.assertIn(f"<p>{msg}</p>", rich)
+        self.assertIn("<hr/>", rich)
+        for expected in ("删除文件：12 个", "删除转移记录：8 条", "删除种子：3 个"):
+            self.assertIn(expected, rich)
+        for line in p._build_notify_text(msg).splitlines():
+            self.assertIn(line, rich, "富文本应包含纯文本的每一行")
+
+    def test_rich_escapes_html(self):
+        """摘要中的尖括号与 & 必须转义，不能破坏富文本结构。"""
+        p = self._plugin()
+        p._clean_stats = {}
+        rich = p._build_notify_rich("目录 <A&B> 不存在")
+        self.assertIn("&lt;A&amp;B&gt;", rich)
+        self.assertNotIn("<A&B>", rich)
+
+    def test_rich_warning_bold(self):
+        """空间未如期释放的告警行加粗，其余计数行保持普通段落。"""
+        p = self._plugin()
+        p._clean_stats = {"files": 1, "stalled": True}
+        rich = p._build_notify_rich("摘要")
+        self.assertIn(
+            "<p><b>⚠️ 空间未如期释放，已停止清理（详见插件日志）</b></p>", rich
+        )
+        self.assertIn("<p>共删除文件：1 个</p>", rich)
+
+    def test_rich_without_counts_keeps_single_paragraph(self):
+        """没有计数时不加分隔线与空计数块，只保留标题与摘要。"""
+        p = self._plugin()
+        p._clean_stats = {"files": 0, "transfers": 0, "seeds": 0}
+        rich = p._build_notify_rich("空间充足，无需清理")
+        self.assertNotIn("<hr/>", rich)
+        self.assertIn("<p>空间充足，无需清理</p>", rich)
+
+
 class TestNotifyContentE2E(_NotifyBase):
     """端到端：check_and_clean 实际发出的通知只含计数，不含文件明细。"""
 
@@ -163,8 +210,10 @@ class TestNotifyContentE2E(_NotifyBase):
         self.configure([self.dl], threshold=500, notify=True)
         captured = {}
 
-        def fake_post(mtype=None, title=None, text=None):
+        def fake_post(mtype=None, title=None, text=None, **kwargs):
             captured["text"] = text
+            captured["rich_message"] = kwargs.get("rich_message")
+            captured["rich_message_format"] = kwargs.get("rich_message_format")
 
         with self.patch_free([1 * GIB, 10 * GIB, 10 * GIB]):
             with mock.patch.object(
@@ -176,6 +225,10 @@ class TestNotifyContentE2E(_NotifyBase):
             "secret_movie.mkv", captured["text"], "被删文件名不应出现在通知里"
         )
         self.assertNotIn("/download/", captured["text"])
+        self.assertEqual(captured["rich_message_format"], "html")
+        self.assertIn("<h3>", captured["rich_message"])
+        self.assertIn("删除文件：1 个", captured["rich_message"])
+        self.assertNotIn("secret_movie.mkv", captured["rich_message"])
 
 
 if __name__ == "__main__":
