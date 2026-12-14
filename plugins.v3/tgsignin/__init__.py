@@ -19,6 +19,7 @@ TgSignin —— Telegram 多账号自动签到（MoviePilot V3 插件）。
 from __future__ import annotations
 
 import asyncio
+import html as html_lib
 import os
 import re
 import threading
@@ -122,6 +123,30 @@ from .core.store import (
 from .version import VERSION
 
 __all__ = ["TgSignin"]
+
+
+def _rich_notification(title: Any, text: Any) -> str:
+    """
+    生成与特效字幕监控 / 保种空间守护一致的 HTML 富文本通知。
+
+    标题作为 h3，正文按行拆成段落并以分隔线隔开；告警与失败行加粗。
+    与纯文本 text 信息量相同，动态内容统一做 HTML 转义，避免账号显示名
+    或 Telegram 回复里的尖括号破坏排版。
+
+    :param title: 通知标题
+    :param text: 通知正文（纯文本）
+    :return: rich_message 的 HTML 文本
+    """
+    parts = [f"<h3>{html_lib.escape(str(title or 'Telegram 签到'))}</h3>"]
+    lines = [line for line in str(text or "").splitlines() if line.strip()]
+    if lines:
+        parts.append("<hr/>")
+        for line in lines:
+            if line.startswith(("⚠️", "执行失败", "失败")):
+                parts.append(f"<p><b>{html_lib.escape(line)}</b></p>")
+            else:
+                parts.append(f"<p>{html_lib.escape(line)}</p>")
+    return "\n".join(parts)
 
 
 def _short(value: Any, limit: int = 80) -> str:
@@ -734,7 +759,7 @@ class TgSignin(_PluginBase):
             if not _SIGNIN_LOCK.acquire(blocking=False):
                 logger.info("【TgSignin】签到正在执行，本次登录动作未启动")
                 try:
-                    self.post_message(
+                    self._notify(
                         mtype=MessageType.Plugin,
                         title="【Telegram 登录】",
                         text="签到任务正在执行，本次登录动作未执行；稍后重新保存一次即可。",
@@ -789,7 +814,7 @@ class TgSignin(_PluginBase):
             )
             if not ok:
                 try:
-                    self.post_message(
+                    self._notify(
                         mtype=MessageType.Plugin,
                         title="【Telegram 登录】",
                         text=f"{account.display()} {action} 失败：{message}",
@@ -2549,6 +2574,24 @@ class TgSignin(_PluginBase):
         self._raw_config = payload
         self.update_config(payload)
 
+    def _notify(self, title: Any, text: Any, **kwargs: Any) -> None:
+        """
+        发送插件通知：保留纯文本，并附加统一 HTML 富文本。
+
+        :param title: 通知标题
+        :param text: 通知正文（纯文本）
+        :param kwargs: 透传渠道、用户与消息类型（默认 Plugin）
+        """
+        message_type = kwargs.pop("mtype", MessageType.Plugin)
+        self.post_message(
+            mtype=message_type,
+            title=str(title or ""),
+            text=str(text or ""),
+            rich_message=_rich_notification(title, text),
+            rich_message_format="html",
+            **kwargs,
+        )
+
     def _notify_login_failure(
         self, account: AccountConfig, action: str, message: str
     ) -> None:
@@ -2562,7 +2605,7 @@ class TgSignin(_PluginBase):
         """
 
         try:
-            self.post_message(
+            self._notify(
                 mtype=MessageType.Plugin,
                 title="【Telegram 登录】",
                 text=f"{account.display()} {action} 失败：{message}",
@@ -3216,7 +3259,7 @@ class TgSignin(_PluginBase):
         if not text:
             return
         try:
-            self.post_message(
+            self._notify(
                 mtype=MessageType.Plugin,
                 title="【Telegram 自动签到】",
                 text=text,
@@ -3330,7 +3373,7 @@ class TgSignin(_PluginBase):
             answer = "参数用法：/tgsignin [账号标识] [bot 用户名]；不带参数即全量签到"
             args = str(data.get("arg_str") or "").split()
             if len(args) > 2:
-                self.post_message(channel=channel, source=source, userid=userid,
+                self._notify(channel=channel, source=source, userid=userid,
                                   title="Telegram 签到", text=answer)
                 return
             only_account = args[0] if args else None
@@ -3349,7 +3392,7 @@ class TgSignin(_PluginBase):
                     text = f"{text}；可用：{self._targets_hint()}"
             except Exception as error:  # pylint: disable=broad-except
                 text = f"执行失败：{type(error).__name__}: {error}"
-            self.post_message(
+            self._notify(
                 channel=channel,
                 source=source,
                 userid=userid,
@@ -3365,7 +3408,7 @@ class TgSignin(_PluginBase):
                 available = (
                     "、".join(item.key for item in self._accounts) or "（未配置账号）"
                 )
-                self.post_message(
+                self._notify(
                     channel=channel,
                     source=source,
                     userid=userid,
@@ -3382,7 +3425,7 @@ class TgSignin(_PluginBase):
                     text = str(result.get("message") or "查询失败")
             except Exception as error:  # pylint: disable=broad-except
                 text = f"执行失败：{type(error).__name__}: {error}"
-            self.post_message(
+            self._notify(
                 channel=channel,
                 source=source,
                 userid=userid,
@@ -3394,7 +3437,7 @@ class TgSignin(_PluginBase):
         if action == "tgsignin_login":
             args = str(data.get("arg_str") or "").split()
             if len(args) < 2:
-                self.post_message(
+                self._notify(
                     channel=channel,
                     source=source,
                     userid=userid,
@@ -3405,7 +3448,7 @@ class TgSignin(_PluginBase):
                 return
             account = self._find_account(args[0])
             if account is None:
-                self.post_message(channel=channel, source=source, userid=userid,
+                self._notify(channel=channel, source=source, userid=userid,
                                   title="Telegram 登录", text=f"找不到账号 {args[0]}")
                 return
             code = args[1]
@@ -3436,7 +3479,7 @@ class TgSignin(_PluginBase):
                 result = {"ok": False, "message": f"登录异常：{type(error).__name__}: {error}"}
             if result.get("ok"):
                 record_login(self.get_data_path(), account.key, result.get("me") or {})
-            self.post_message(
+            self._notify(
                 channel=channel,
                 source=source,
                 userid=userid,
@@ -3459,7 +3502,7 @@ class TgSignin(_PluginBase):
                     f"{item.get('account')} → {item.get('bot')} "
                     f"{str(item.get('reply') or item.get('error') or '')[:60]}"
                 )
-            self.post_message(
+            self._notify(
                 channel=channel,
                 source=source,
                 userid=userid,
