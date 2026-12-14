@@ -1173,6 +1173,51 @@ class DoubanScoreWatchTestCase(unittest.TestCase):
         self.assertTrue(binding.get("pre_scored"))
         self.assertNotIn("baseline_pending", binding)
 
+    def test_notice_sends_html_rich_message(self):
+        """通知同时发送 HTML 富文本，标题与正文信息量与纯文本一致。"""
+        state = {
+            "entries": {},
+            "pending_notices": [
+                {
+                    "title": "【豆瓣开分】喜人奇妙夜3 7.9 分",
+                    "text": "媒体：喜人奇妙夜3（2026，电视剧）\n"
+                            "豆瓣评分：7.9 分（123 人评价）",
+                }
+            ],
+        }
+        captured = {}
+
+        def sender(**kwargs):
+            """捕获发送参数。"""
+            captured.update(kwargs)
+
+        self.plugin.post_message = sender
+        self.plugin._flush_notices(state)
+        rich = captured.get("rich_message") or ""
+        self.assertEqual(captured.get("rich_message_format"), "html")
+        self.assertIn("<h3>【豆瓣开分】喜人奇妙夜3 7.9 分</h3>", rich)
+        self.assertIn("<p>媒体：喜人奇妙夜3（2026，电视剧）</p>", rich)
+        self.assertIn("<p>豆瓣评分：7.9 分（123 人评价）</p>", rich)
+
+    def test_notice_rich_escapes_html(self):
+        """片名中的尖括号与 & 必须转义，不能破坏富文本结构。"""
+        state = {
+            "entries": {},
+            "pending_notices": [
+                {
+                    "title": "【豆瓣开分】A&B 8.0 分",
+                    "text": "媒体：<测试>（2026，电视剧）",
+                }
+            ],
+        }
+        captured = {}
+        self.plugin.post_message = lambda **kwargs: captured.update(kwargs)
+        self.plugin._flush_notices(state)
+        rich = captured["rich_message"]
+        self.assertIn("A&amp;B", rich)
+        self.assertIn("&lt;测试&gt;", rich)
+        self.assertNotIn("<测试>", rich)
+
     def test_notice_retry_backoff_and_limit(self):
         """通知失败按次数退避，达到上限后丢弃。"""
         state = {"entries": {}, "pending_notices": [{"title": "t", "text": "b"}]}
