@@ -302,7 +302,13 @@ MUTANTS = [
     ),
     (
         "告警不再发送：失效与降级都只写日志",
-        """            self.post_message(mtype=MessageType.Plugin, title=title, text=text)""",
+        """            self.post_message(
+                mtype=MessageType.Plugin,
+                title=title,
+                text=text,
+                rich_message=_rich_notification(title, text),
+                rich_message_format="html",
+            )""",
         """            pass""",
         "应导致 test_seam_missing_disables_without_raise 失败",
     ),

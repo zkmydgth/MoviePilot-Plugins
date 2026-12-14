@@ -82,4 +82,12 @@ class _PluginBase:
     def post_message(self, mtype: Any = None, title: Optional[str] = None,
                      text: Optional[str] = None, **kwargs: Any) -> None:
         """记录一条通知（不真正发送）。"""
-        self.sent_messages.append({"mtype": mtype, "title": title, "text": text})
+        self.sent_messages.append(
+            {
+                "mtype": mtype,
+                "title": title,
+                "text": text,
+                "rich_message": kwargs.get("rich_message"),
+                "rich_message_format": kwargs.get("rich_message_format"),
+            }
+        )

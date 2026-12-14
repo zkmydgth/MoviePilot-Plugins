@@ -52,6 +52,7 @@
 """
 
 import dataclasses
+import html as html_lib
 import re
 import threading
 import time
@@ -80,6 +81,31 @@ except Exception:  # noqa: BLE001 - 兼容不提供该调度门面的宿主
     add_plugin_once_job = None  # type: ignore[assignment]
 
 from .version import VERSION
+
+
+def _rich_notification(title: Any, text: Any) -> str:
+    """
+    生成与特效字幕监控 / 保种空间守护一致的 HTML 富文本通知。
+
+    标题作为 h3，正文按行拆成段落并以分隔线隔开；告警与失败行加粗。
+    与纯文本 text 信息量相同，动态内容统一做 HTML 转义，避免片名或
+    文件名里的尖括号破坏排版。
+
+    :param title: 通知标题
+    :param text: 通知正文（纯文本）
+    :return: rich_message 的 HTML 文本
+    """
+    parts = [f"<h3>{html_lib.escape(str(title or '综艺正片守卫'))}</h3>"]
+    lines = [line for line in str(text or "").splitlines() if line.strip()]
+    if lines:
+        parts.append("<hr/>")
+        for line in lines:
+            if line.startswith(("⚠️", "执行失败", "失败")):
+                parts.append(f"<p><b>{html_lib.escape(line)}</b></p>")
+            else:
+                parts.append(f"<p>{html_lib.escape(line)}</p>")
+    return "\n".join(parts)
+
 
 # ============================ 默认配置 ============================
 
@@ -679,7 +705,13 @@ class VarietyGuard(_PluginBase):
                     "处理：请检查 MoviePilot 版本与插件详情页的补丁状态，"
                     "确认后重装或回滚插件版本。"
                 )
-            self.post_message(mtype=MessageType.Plugin, title=title, text=text)
+            self.post_message(
+                mtype=MessageType.Plugin,
+                title=title,
+                text=text,
+                rich_message=_rich_notification(title, text),
+                rich_message_format="html",
+            )
         except Exception as err:  # pragma: no cover - 通知失败不得影响整理
             logger.error("【综艺正片守卫】发送补丁告警失败：%s", err)
 
@@ -1332,10 +1364,13 @@ class VarietyGuard(_PluginBase):
                     f"媒体：{title}\n跳过 {len(skipped)} 个非正片文件、保留 {kept} 个正片文件"
                     "（被跳过的文件留在下载目录，不影响做种）：\n"
                 )
+            notice_text = head + "\n".join(lines) + more + dedupe_note
             self.post_message(
                 mtype=MessageType.Plugin,
                 title=title_text,
-                text=head + "\n".join(lines) + more + dedupe_note,
+                text=notice_text,
+                rich_message=_rich_notification(title_text, notice_text),
+                rich_message_format="html",
             )
         except Exception as err:  # pragma: no cover - 通知失败不得影响整理
             logger.error("【综艺正片守卫】发送通知失败：%s", err)
@@ -1650,18 +1685,26 @@ class VarietyGuard(_PluginBase):
         event_data = getattr(event, "event_data", None) or {}
         action = event_data.get("action") if isinstance(event_data, dict) else None
         if action == "varietyguard_status":
+            title = "【综艺正片守卫】运行统计"
+            text = self._stats_text()
             self.post_message(
                 mtype=MessageType.Plugin,
-                title="【综艺正片守卫】运行统计",
-                text=self._stats_text(),
+                title=title,
+                text=text,
+                rich_message=_rich_notification(title, text),
+                rich_message_format="html",
             )
         elif action == "varietyguard_reset":
             self.save_data(DATA_KEY_STATS, {})
             self.save_data(DATA_KEY_RECORDS, [])
+            title = "【综艺正片守卫】统计已重置"
+            text = "跳过统计与记录已清空。"
             self.post_message(
                 mtype=MessageType.Plugin,
-                title="【综艺正片守卫】统计已重置",
-                text="跳过统计与记录已清空。",
+                title=title,
+                text=text,
+                rich_message=_rich_notification(title, text),
+                rich_message_format="html",
             )
 
     def _stats_text(self) -> str:
