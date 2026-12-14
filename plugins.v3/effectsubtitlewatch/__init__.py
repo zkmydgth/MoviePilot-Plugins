@@ -24,6 +24,7 @@ iOS App 兼容
 
 from __future__ import annotations
 
+import html as html_lib
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -791,6 +792,104 @@ def _build_recent(
     return recent
 
 
+def _rich_entry_block(index: int, entry: Dict[str, Any], extra_line: str = "") -> str:
+    """生成单条资源的展开富文本块：片名、规格、制作组与站点、可折叠原始种子名。"""
+    display = _short(entry.get("display") or entry.get("title") or "", 60)
+    spec = _short(str(entry.get("spec") or _format_specs(entry)).replace(" ｜ ", " · "), 110)
+    size = _rich_size_text(entry.get("size"))
+    spec_line = " · ".join(part for part in (spec, size if size != "未知" else "") if part)
+    site_names = _rich_site_names(entry.get("sites"))
+    footer = " · ".join(
+        part
+        for part in (
+            _short(entry.get("team"), 40),
+            str(entry.get("pubdate") or "")[:10],
+            _seed_text(entry),
+            "HR" if entry.get("hr") else "",
+            f"站点：{site_names}" if site_names else "",
+            extra_line,
+        )
+        if part
+    )
+    raw_title = str(entry.get("raw") or "")
+    if not raw_title and str(entry.get("title") or "") != str(entry.get("display") or ""):
+        raw_title = str(entry.get("title") or "")
+    raw = _short(raw_title, 220)
+    parts = [f"<p><b>{index}. {html_lib.escape(display)}</b></p>"]
+    if spec_line:
+        parts.append(f"<p>{html_lib.escape(spec_line)}</p>")
+    if footer:
+        parts.append(f"<p>{html_lib.escape(footer)}</p>")
+    if raw:
+        parts.append(
+            f"<details><summary>原始种子名</summary><p>{html_lib.escape(raw)}</p></details>"
+        )
+    return "\n".join(parts)
+
+
+def _rich_compact_line(index: int, entry: Dict[str, Any], extra_line: str = "") -> str:
+    """生成单条资源的紧凑富文本行，供折叠区展示，避免长通知撑满手机屏幕。"""
+    display = _short(entry.get("display") or entry.get("title") or "", 60)
+    spec = _short(str(entry.get("spec") or _format_specs(entry)).replace(" ｜ ", " · "), 90)
+    size = _rich_size_text(entry.get("size"))
+    spec_line = " · ".join(part for part in (spec, size if size != "未知" else "") if part)
+    site_names = _rich_site_names(entry.get("sites"))
+    footer = " · ".join(
+        part
+        for part in (
+            _short(entry.get("team"), 30),
+            _seed_text(entry),
+            f"站点：{site_names}" if site_names else "",
+            extra_line,
+        )
+        if part
+    )
+    return (
+        f"<p><b>{index}. {html_lib.escape(display)}</b><br/>"
+        f"{html_lib.escape(spec_line)}"
+        f"{('<br/>' + html_lib.escape(footer)) if footer else ''}</p>"
+    )
+
+
+def _rich_notification(
+    heading: str,
+    summary: str,
+    expanded: List[str],
+    compact: List[str],
+    more_note: str = "",
+) -> str:
+    """拼装一条插件通知的富文本：前三条展开，其余折叠，末尾提示未展示数量。"""
+    parts = [f"<h3>{html_lib.escape(heading)}</h3>", f"<p>{html_lib.escape(summary)}</p>"]
+    if expanded:
+        parts.append("<hr/>")
+        parts.extend(expanded)
+    if compact:
+        parts.append(f"<details><summary>展开其余 {len(compact)} 条</summary>")
+        parts.append("<hr/>")
+        parts.extend(compact)
+        parts.append("</details>")
+    if more_note:
+        parts.append(f"<footer>{html_lib.escape(more_note)}</footer>")
+    return "\n".join(parts)
+
+
+def _rich_site_names(sites: Any) -> str:
+    """把通知条目或详情页缓存中的站点列表统一为站点名文本，兼容字典与字符串两种旧结构。"""
+    names: List[str] = []
+    for site in sites or []:
+        name = site.get("name") if isinstance(site, dict) else site
+        if name:
+            names.append(str(name))
+    return "、".join(names)
+
+
+def _rich_size_text(value: Any) -> str:
+    """把通知条目的字节数或详情页缓存中已格式化的容量文本统一为可展示大小。"""
+    if isinstance(value, str) and value.strip() and not re.fullmatch(r"\d+(?:\.\d+)?", value.strip()):
+        return value.strip()
+    return _format_size(value)
+
+
 # ============================ 插件 ============================
 
 
@@ -870,6 +969,23 @@ class EffectSubtitleWatch(_PluginBase):
     def get_api(self) -> List[Dict[str, Any]]:
         """返回插件 API 列表（本插件不提供 API）。"""
         return []
+
+    def get_module(self) -> Dict[str, Any]:
+        """注册发送前清理本插件通知详情链接的通知模块扩展。"""
+        return {"post_message": self._strip_detail_link}
+
+    def _strip_detail_link(self, message: Any = None, **kwargs: Any) -> None:
+        """
+        清除本插件通知末尾由宿主自动追加的详情链接。
+
+        :param message: 待发送的通知消息
+        :param kwargs: 宿主模块调度的附加参数，当前不使用
+        :return: 始终返回 None，交由宿主继续发送
+        """
+        if message is not None and str(getattr(message, "title", "") or "").startswith("【特效字幕监控】"):
+            if getattr(message, "link", None):
+                message.link = None
+        return None
 
     def get_service(self) -> List[Dict[str, Any]]:
         """注册分钟级心跳；心跳只判断是否到期，重载或重启不会重置检查周期。"""
@@ -1597,12 +1713,23 @@ class EffectSubtitleWatch(_PluginBase):
         """首次运行发送一条基线说明，不逐条推送。"""
         if not self._notify_enabled:
             return
+        rich_message = _rich_notification(
+            "🎯 特效字幕 · 基线已建立",
+            f"已记录现有 {count} 条特效资源，之后只推送新增。",
+            [
+                f"<p>关键词：{html_lib.escape('、'.join(self._keywords))}</p>",
+                f"<p>检查间隔：{self._interval_minutes} 分钟</p>",
+            ],
+            [],
+        )
         try:
             self.post_message(
                 mtype=MessageType.Plugin,
                 title="【特效字幕监控】基线已建立",
                 text=f"已记录现有 {count} 条特效资源，之后只推送新增。\n"
                      f"关键词：{'、'.join(self._keywords)}；间隔：{self._interval_minutes} 分钟。",
+                rich_message=rich_message,
+                rich_message_format="html",
             )
         except Exception as err:  # noqa: BLE001 - 通知失败不影响状态
             logger.error("【特效字幕监控】发送基线通知失败：%s", err)
@@ -1619,9 +1746,33 @@ class EffectSubtitleWatch(_PluginBase):
         if new_items:
             lines, link = self._describe_new_items(new_items, more)
             title = f"【特效字幕监控】发现 {len(new_items)} 条新资源"
+            shown = new_items[: self._max_items]
+            rich_message = _rich_notification(
+                f"🎯 特效字幕 · {len(shown)} 条新资源",
+                f"关键词：{'、'.join(self._keywords)} · 本次展示 {len(shown)} 条",
+                [_rich_entry_block(index, entry) for index, entry in enumerate(shown[:3], 1)],
+                [_rich_compact_line(index, entry) for index, entry in enumerate(shown[3:], 4)],
+                f"还有 {more} 条未展示，可打开插件详情页查看" if more else "",
+            )
         else:
             lines, link = self._describe_new_sites(new_site_items)
             title = f"【特效字幕监控】{len(new_site_items)} 条资源新增站点"
+            shown = new_site_items[: self._max_items]
+            rich_message = _rich_notification(
+                f"🎯 特效字幕 · {len(shown)} 条资源新增站点",
+                f"关键词：{'、'.join(self._keywords)} · 本次展示 {len(shown)} 条",
+                [
+                    _rich_entry_block(
+                        index,
+                        entry,
+                        "新增站点：" + "、".join(
+                            str(site.get("name") or "") for site in entry.get("new_sites") or []
+                        ),
+                    )
+                    for index, entry in enumerate(shown[:3], 1)
+                ],
+                [_rich_compact_line(index, entry) for index, entry in enumerate(shown[3:], 4)],
+            )
         if not lines:
             return
         try:
@@ -1630,6 +1781,8 @@ class EffectSubtitleWatch(_PluginBase):
                 title=title,
                 text="\n".join(lines),
                 link=link or None,
+                rich_message=rich_message,
+                rich_message_format="html",
             )
         except Exception as err:  # noqa: BLE001 - 通知失败不影响状态
             logger.error("【特效字幕监控】发送通知失败：%s", err)

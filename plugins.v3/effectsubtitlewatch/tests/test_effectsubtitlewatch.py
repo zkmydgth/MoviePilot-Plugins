@@ -4,6 +4,7 @@
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -779,3 +780,36 @@ def test_get_page_shows_next_check() -> None:
     plugin._next_check_at = None
     page = plugin.get_page()
     assert "下次检查：2026-11-27 12:30" in page[0]["props"]["text"]
+
+
+def test_notify_new_builds_rich_html_without_detail_link() -> None:
+    """新增通知同时生成富文本：展开块、折叠原始名，且正文不含详情链接。"""
+    plugin = EffectSubtitleWatch()
+    plugin._notify_enabled = True
+    plugin._max_items = 5
+    grouped = _group_candidates(
+        [
+            _item(14, "站点甲", "Moana 2026 2160p TrueHD7.1-DepWeb", 100, labels=[], page_url="https://a/1"),
+            _item(9, "站点乙", "Moana 2026 2160p TrueHD7.1-DepWeb", 100, pri=2, labels=[], page_url="https://b/1"),
+        ]
+    )
+    entry = next(iter(grouped.values()))
+    entry["display"] = "海洋奇缘（2026）"
+    plugin._notify_new([entry], [], 0)
+    message = plugin.messages[0]
+    rich = message["rich_message"]
+    assert message["rich_message_format"] == "html"
+    assert "<h3>" in rich
+    assert "原始种子名" in rich
+    assert "查看详情" not in rich
+
+
+def test_strip_detail_link_only_for_own_notifications() -> None:
+    """发送前只清除本插件通知的详情链接，其他通知保持原样。"""
+    plugin = EffectSubtitleWatch()
+    own = SimpleNamespace(title="【特效字幕监控】发现 1 条新资源", link="https://mp/1")
+    plugin._strip_detail_link(message=own)
+    assert own.link is None
+    other = SimpleNamespace(title="其它通知", link="https://mp/1")
+    plugin._strip_detail_link(message=other)
+    assert other.link == "https://mp/1"
