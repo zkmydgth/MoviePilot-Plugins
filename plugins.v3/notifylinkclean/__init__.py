@@ -11,6 +11,8 @@ from app.log import logger
 from app.plugins import _PluginBase
 from app.schemas.types import ContentType
 
+from .version import VERSION
+
 
 class NotifyLinkClean(_PluginBase):
     """发送前清除指定通知场景的详情链接。"""
@@ -18,7 +20,7 @@ class NotifyLinkClean(_PluginBase):
     plugin_name = "通知去链接"
     plugin_desc = "移除下载、入库、订阅通知末尾自动追加的「查看详情」链接，保留自定义通知正文，不跳转 MP 详情页。"
     plugin_icon = "notifylinkclean.png"
-    plugin_version = "1.0.0"
+    plugin_version = VERSION
     plugin_label = "通知,工具"
     plugin_author = "zkmydgth"
     plugin_config_prefix = "notifylinkclean_"
