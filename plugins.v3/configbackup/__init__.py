@@ -1,5 +1,6 @@
 import glob
 import hashlib
+import html as html_lib
 import json
 import os
 import posixpath
@@ -32,6 +33,31 @@ from .version import VERSION
 from .guard import BackupGuard, count_daily_runs
 from .webdav_client import WebDAVClient, WebDAVError
 from app.sdk.string import StringUtils
+
+
+def _rich_notification(title: Any, text: Any) -> str:
+    """
+    生成与特效字幕监控 / 保种空间守护一致的 HTML 富文本通知。
+
+    标题作为 h3，正文按行拆成段落并以分隔线隔开；告警与失败行加粗。
+    与纯文本 text 信息量相同，动态内容统一做 HTML 转义，避免备份文件名
+    或错误信息里的尖括号破坏排版。
+
+    :param title: 通知标题
+    :param text: 通知正文（纯文本）
+    :return: rich_message 的 HTML 文本
+    """
+    parts = [f"<h3>{html_lib.escape(str(title or '配置备份'))}</h3>"]
+    lines = [line for line in str(text or "").splitlines() if line.strip()]
+    if lines:
+        parts.append("<hr/>")
+        for line in lines:
+            if line.startswith(("⚠️", "执行失败", "失败")):
+                parts.append(f"<p><b>{html_lib.escape(line)}</b></p>")
+            else:
+                parts.append(f"<p>{html_lib.escape(line)}</p>")
+    return "\n".join(parts)
+
 
 try:  # 加密是可选能力：宿主环境缺 cryptography 时只禁用加密，不影响明文备份
     from cryptography.exceptions import InvalidTag
@@ -1613,6 +1639,8 @@ class ConfigBackup(_PluginBase):
                             mtype=self.__notify_mtype(),
                             title="【配置还原完成】",
                             text=msg,
+                            rich_message=_rich_notification("【配置还原完成】", msg),
+                            rich_message_format="html",
                         )
                     full_msg = f"还原前已自动备份当前状态（{bk_msg}）。{msg}" if bk_ok else msg
                     return {"success": ok, "message": full_msg, "data": None}
@@ -2947,6 +2975,8 @@ class ConfigBackup(_PluginBase):
                 mtype=self.__notify_mtype(),
                 title=title,
                 text=text,
+                rich_message=_rich_notification(title, text),
+                rich_message_format="html",
                 buttons=buttons,
             )
         except Exception as e:
@@ -3028,6 +3058,8 @@ class ConfigBackup(_PluginBase):
                 mtype=self.__notify_mtype(),
                 title="【配置备份】",
                 text=message,
+                rich_message=_rich_notification("【配置备份】", message),
+                rich_message_format="html",
                 **{key: value for key, value in context.items() if value},
             )
             logger.info(f"备份数量兜底按钮回调：{decision} -> {ok}")
@@ -3056,10 +3088,13 @@ class ConfigBackup(_PluginBase):
         success, msg = self.__run_backup(local_only=local_only, protect=protect)
         if notify and self._notify:
             try:
+                title = "【配置备份完成】" if success else "【配置备份失败】"
                 self.post_message(
                     mtype=self.__notify_mtype(),
-                    title="【配置备份完成】" if success else "【配置备份失败】",
+                    title=title,
                     text=msg,
+                    rich_message=_rich_notification(title, msg),
+                    rich_message_format="html",
                 )
             except Exception as e:
                 logger.error(f"发送备份通知失败: {e}")
