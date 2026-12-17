@@ -25,7 +25,6 @@
 
 import asyncio
 import functools
-import html as html_lib
 import os
 import re
 import shutil
@@ -46,6 +45,13 @@ from app.db.oper.transferhistory import TransferHistoryOper
 from app.runtime.log import logger
 from app.plugins import _PluginBase
 from app.schemas.types import DownloaderType, EventType, MessageType
+from app.sdk.notification import (
+    NotificationBlock,
+    NotificationContent,
+    NotificationField,
+    PluginNotificationSample,
+    PluginNotificationType,
+)
 
 from .version import VERSION
 
@@ -495,6 +501,37 @@ class SeedSpaceGuard(_PluginBase):
     def get_state(self) -> bool:
         """获取插件启用状态。"""
         return self._enabled
+
+    @staticmethod
+    def get_notification_types() -> List[PluginNotificationType]:
+        """声明插件会发送的通知类型与预览样本。"""
+        sample_text = (
+            "清理完成，停手时剩余 501GB\n"
+            "共删除文件：12 个\n"
+            "共删除转移记录：8 条\n"
+            "共删除种子：3 个"
+        )
+        content = NotificationContent(
+            title="🧹 保种空间守护",
+            blocks=[NotificationBlock(text="清理完成，停手时剩余 501GB")],
+            fields=[
+                NotificationField("共删除文件", "12 个"),
+                NotificationField("共删除转移记录", "8 条"),
+                NotificationField("共删除种子", "3 个"),
+            ],
+        )
+        return [
+            PluginNotificationType(
+                type="summary",
+                name="清理汇总",
+                description="每次空间检查与清理结束后发送汇总计数。",
+                sample=PluginNotificationSample(
+                    title="保种空间守护",
+                    text=sample_text,
+                    content=content,
+                ),
+            )
+        ]
 
     @staticmethod
     def get_command() -> List[Dict[str, Any]]:
@@ -1493,8 +1530,8 @@ class SeedSpaceGuard(_PluginBase):
                     mtype=MessageType.Plugin,
                     title="保种空间守护",
                     text=text,
-                    rich_message=self._build_notify_rich(msg),
-                    rich_message_format="html",
+                    rich_content=self._build_notify_content(msg),
+                    notice_type="summary",
                 )
             except Exception as err:
                 logger.error("【保种空间守护】发送通知失败：%s", err)
@@ -1551,30 +1588,27 @@ class SeedSpaceGuard(_PluginBase):
             return msg
         return msg + "\n" + "\n".join(lines)
 
-    def _build_notify_rich(self, msg: str) -> str:
+    def _build_notify_content(self, msg: str) -> NotificationContent:
         """
-        构造与纯文本信息量一致的 HTML 富文本通知。
+        构造与纯文本信息量一致的结构化通知内容。
 
-        结构对齐「特效字幕监控」的推送：标题、摘要、分隔线、逐行计数；
-        告警与取消行加粗，其余为普通段落。动态文本统一做 HTML 转义，
-        避免摘要里的目录名、种子名带 ``<`` 或 ``&`` 时破坏排版。
+        摘要作为段落，计数行转为字段，告警与取消行保持段落，信息量与
+        ``_build_notify_text`` 一致。
 
         :param msg: 结果摘要（与纯文本通知同一份内容）
-        :return: rich_message 的 HTML 文本
+        :return: 结构化通知内容
         """
-        parts = [
-            f"<h3>🧹 {html_lib.escape('保种空间守护')}</h3>",
-            f"<p>{html_lib.escape(msg)}</p>",
-        ]
-        lines = self._notify_detail_lines()
-        if lines:
-            parts.append("<hr/>")
-            for line in lines:
-                if line.startswith("⚠️") or line.startswith("已按请求取消"):
-                    parts.append(f"<p><b>{html_lib.escape(line)}</b></p>")
-                else:
-                    parts.append(f"<p>{html_lib.escape(line)}</p>")
-        return "\n".join(parts)
+        blocks = [NotificationBlock(text=msg)]
+        fields: List[NotificationField] = []
+        for line in self._notify_detail_lines():
+            if line.startswith(("⚠️", "已按请求取消")) or "：" not in line:
+                blocks.append(NotificationBlock(text=line))
+                continue
+            label, value = line.split("：", 1)
+            fields.append(NotificationField(label=label, value=value))
+        return NotificationContent(
+            title="🧹 保种空间守护", blocks=blocks, fields=fields
+        )
 
     def _disk_free_bytes(self) -> Optional[int]:
         """
