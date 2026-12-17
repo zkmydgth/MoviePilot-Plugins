@@ -167,6 +167,8 @@ class ConfigBackup(_PluginBase):
     plugin_name = "配置备份"
     # 插件描述
     plugin_desc = "定时备份 MoviePilot 系统配置、数据库及插件配置到指定目录，支持保留数量自动清理、手动触发和一键还原。"
+    # 插件图标
+    plugin_icon = "configbackup.png"
     # 插件版本（从 version.py 读取，避免与包版本不同步）
     plugin_version = VERSION
     # 插件作者

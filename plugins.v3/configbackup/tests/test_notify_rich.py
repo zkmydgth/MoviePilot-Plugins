@@ -40,6 +40,8 @@ class TestTextContent(unittest.TestCase):
 
     def test_notification_types_declare_samples(self):
         """通知类型声明纯静态并带完整样本。"""
+        self.assertTrue(ConfigBackup.plugin_icon)
+        self.assertTrue(ConfigBackup.plugin_name)
         types = ConfigBackup.get_notification_types()
         self.assertEqual(
             [item.type for item in types],
