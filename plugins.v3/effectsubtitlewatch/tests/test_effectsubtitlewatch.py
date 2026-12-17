@@ -782,8 +782,8 @@ def test_get_page_shows_next_check() -> None:
     assert "下次检查：2026-11-27 12:30" in page[0]["props"]["text"]
 
 
-def test_notify_new_builds_rich_html_without_detail_link() -> None:
-    """新增通知同时生成富文本：展开块、折叠原始名，且正文不含详情链接。"""
+def test_notify_new_builds_structured_content_without_detail_link() -> None:
+    """新增通知发送结构化内容：展开块含原始种子名，纯文本保持原样。"""
     plugin = EffectSubtitleWatch()
     plugin._notify_enabled = True
     plugin._max_items = 5
@@ -797,11 +797,51 @@ def test_notify_new_builds_rich_html_without_detail_link() -> None:
     entry["display"] = "海洋奇缘（2026）"
     plugin._notify_new([entry], [], 0)
     message = plugin.messages[0]
-    rich = message["rich_message"]
-    assert message["rich_message_format"] == "html"
-    assert "<h3>" in rich
-    assert "原始种子名" in rich
-    assert "查看详情" not in rich
+    assert message["notice_type"] == "new_items"
+    content = message["rich_content"]
+    assert content.title == "🎯 特效字幕 · 1 条新资源"
+    block_titles = [block.title for block in content.blocks if block.title]
+    assert any("海洋奇缘（2026）" in title for title in block_titles)
+    block_texts = "\n".join(block.text or "" for block in content.blocks)
+    assert "原始种子名：Moana 2026 2160p TrueHD7.1-DepWeb" in block_texts
+    assert "查看详情" not in block_texts
+    assert "rich_message" not in message
+    assert "海洋奇缘（2026）" in message["text"]
+
+
+def test_notify_baseline_and_new_sites_use_declared_types() -> None:
+    """基线、新增站点通知分别带对应通知类型与结构化内容。"""
+    plugin = EffectSubtitleWatch()
+    plugin._notify_enabled = True
+    plugin._keywords = ["特效"]
+    plugin._interval_minutes = 360
+    plugin._notify_baseline(3)
+    baseline = plugin.messages[-1]
+    assert baseline["notice_type"] == "baseline"
+    assert baseline["rich_content"].fields[0].value == "特效"
+    assert baseline["rich_content"].fields[1].value == "360 分钟"
+
+    grouped = _group_candidates(
+        [_item(14, "站点甲", "Moana 2026 2160p TrueHD7.1-DepWeb", 100, labels=[], page_url="https://a/1")]
+    )
+    entry = next(iter(grouped.values()))
+    entry["display"] = "海洋奇缘（2026）"
+    entry["new_sites"] = [{"name": "站点乙"}]
+    plugin._notify_new([], [entry], 0)
+    message = plugin.messages[-1]
+    assert message["notice_type"] == "new_sites"
+    block_texts = "\n".join(block.text or "" for block in message["rich_content"].blocks)
+    assert "新增站点：站点乙" in block_texts
+
+
+def test_get_notification_types_declares_samples() -> None:
+    """通知类型声明为纯静态并带完整样本。"""
+    types = EffectSubtitleWatch.get_notification_types()
+    assert [item.type for item in types] == ["baseline", "new_items", "new_sites"]
+    for item in types:
+        assert item.sample is not None
+        assert item.sample.content is not None
+        assert item.sample.title
 
 
 def test_strip_detail_link_only_for_own_notifications() -> None:

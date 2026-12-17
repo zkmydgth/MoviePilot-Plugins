@@ -12,16 +12,16 @@ https://github.com/zkmydgth/MoviePilot-Plugins
 
 | 插件 | 用途 | 适用版本 |
 | --- | --- | --- |
-| [**配置备份**](#配置备份configbackup) | 定时备份系统配置、数据库与插件数据，备份内容可勾选，支持 WebDAV 远端上传与取回 | MoviePilot >= 3.0.0 |
-| [**保种空间守护**](#保种空间守护seedspaceguard) | 空间不足时自动清理保种最久的资源，避免 H&R | MoviePilot >= 3.0.0 |
-| [**Telegram 自动签到**](#telegram-自动签到tgsignin) | 多账号定时到各自订阅的 Telegram bot 签到，也支持**群内签到**（按钮式/命令式） | MoviePilot >= 3.0.0 |
-| [**综艺正片守卫**](#综艺正片守卫varietyguard) | 整理综艺整季包时按关键词只保留正片、静默跳过先导/花絮/加更等非正片 | MoviePilot >= 3.0.0 |
-| [**豆瓣开分通知**](#豆瓣开分通知doubanscorewatch) | 订阅资源豆瓣出分时推送分数、评价人数与首次观测日期；只追无分条目，支持多条目绑定与集数区间对齐 | MoviePilot >= 3.0.0 |
+| [**配置备份**](#配置备份configbackup) | 定时备份系统配置、数据库与插件数据，备份内容可勾选，支持 WebDAV 远端上传与取回 | MoviePilot >= 3.3.6 |
+| [**保种空间守护**](#保种空间守护seedspaceguard) | 空间不足时自动清理保种最久的资源，避免 H&R | MoviePilot >= 3.3.6 |
+| [**Telegram 自动签到**](#telegram-自动签到tgsignin) | 多账号定时到各自订阅的 Telegram bot 签到，也支持**群内签到**（按钮式/命令式） | MoviePilot >= 3.3.6 |
+| [**综艺正片守卫**](#综艺正片守卫varietyguard) | 整理综艺整季包时按关键词只保留正片、静默跳过先导/花絮/加更等非正片 | MoviePilot >= 3.3.6 |
+| [**豆瓣开分通知**](#豆瓣开分通知doubanscorewatch) | 订阅资源豆瓣出分时推送分数、评价人数与首次观测日期；只追无分条目，支持多条目绑定与集数区间对齐 | MoviePilot >= 3.3.6 |
 | [**TG 磁力离线**](#tg-磁力离线tgofflinebot) | 在 Telegram 里发磁力 / ed2k / 种子链接即提交 115 离线，整理前做「库已存在」检查与 MP / AI 识别比对，整理完成按剧静默聚合入库通知 | MoviePilot >= 3.0.0 |
-| [**特效字幕监控**](#特效字幕监控effectsubtitlewatch) | 定时浏览站点最新种子，命中「特效」的影视资源推送富文本清单通知（含中文名、版本/来源/编码等规格、促销与做种、制作组、来源站），不下载、不订阅 | MoviePilot >= 3.3.4 |
+| [**特效字幕监控**](#特效字幕监控effectsubtitlewatch) | 定时浏览站点最新种子，命中「特效」的影视资源推送富文本清单通知（含中文名、版本/来源/编码等规格、促销与做种、制作组、来源站），不下载、不订阅 | MoviePilot >= 3.3.6 |
 | [**通知去链接**](#通知去链接notifylinkclean) | 发送前移除下载、入库、订阅通知末尾自动追加的「查看详情」链接，保留自定义富文本，不跳 MP 详情页 | MoviePilot >= 3.3.4 |
 
-> 以上为 **V3 插件线**（源码在 `plugins.v3/`），仅支持 MoviePilot >= 3.0.0。
+> 以上为 **V3 插件线**（源码在 `plugins.v3/`），仅支持 MoviePilot >= 3.0.0。除 TG 磁力离线与通知去链接外，各插件通知已接入 MoviePilot 3.3.6 结构化通知，可在「消息 & 交互 → 通知模板」按插件与通知类型配置模板并预览样本，纯文本回退保持原样。
 > V2 插件线已停止更新，相关说明见文末[附录](#附录v2-插件线已停更)，仅供存档查阅。
 > **115网盘STRM助手（P115StrmHelper）已归档下架**（2026-10-14）：发布版本全部撤回、市场条目已移除，源码保留在 `plugins.v3/p115strmhelper`，说明见文末[附录](#附录115网盘strm助手p115strmhelper已归档下架)。
 
@@ -371,7 +371,7 @@ https://github.com/zkmydgth/MoviePilot-Plugins
 | 项目 | 说明 |
 | --- | --- |
 | 标签 | 站点, 通知, 字幕 |
-| 适用版本 | MoviePilot >= 3.3.4（富文本通知） |
+| 适用版本 | MoviePilot >= 3.3.6（结构化通知） |
 | 源码目录 | `plugins.v3/effectsubtitlewatch` |
 | 外部依赖 | 无（复用 MoviePilot 已配置的站点与元数据识别） |
 
