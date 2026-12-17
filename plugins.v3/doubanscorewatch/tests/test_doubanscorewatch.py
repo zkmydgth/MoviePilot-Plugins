@@ -1173,8 +1173,8 @@ class DoubanScoreWatchTestCase(unittest.TestCase):
         self.assertTrue(binding.get("pre_scored"))
         self.assertNotIn("baseline_pending", binding)
 
-    def test_notice_sends_html_rich_message(self):
-        """通知同时发送 HTML 富文本，标题与正文信息量与纯文本一致。"""
+    def test_notice_sends_structured_content(self):
+        """通知发送结构化内容与通知类型，标题与正文信息量与纯文本一致。"""
         state = {
             "entries": {},
             "pending_notices": [
@@ -1193,14 +1193,21 @@ class DoubanScoreWatchTestCase(unittest.TestCase):
 
         self.plugin.post_message = sender
         self.plugin._flush_notices(state)
-        rich = captured.get("rich_message") or ""
-        self.assertEqual(captured.get("rich_message_format"), "html")
-        self.assertIn("<h3>【豆瓣开分】喜人奇妙夜3 7.9 分</h3>", rich)
-        self.assertIn("<p>媒体：喜人奇妙夜3（2026，电视剧）</p>", rich)
-        self.assertIn("<p>豆瓣评分：7.9 分（123 人评价）</p>", rich)
+        content = captured.get("rich_content")
+        self.assertIsNotNone(content)
+        self.assertEqual(captured.get("notice_type"), "score_open")
+        self.assertEqual(content.title, "【豆瓣开分】喜人奇妙夜3 7.9 分")
+        block_texts = [block.text for block in content.blocks]
+        self.assertIn("媒体：喜人奇妙夜3（2026，电视剧）", block_texts)
+        self.assertIn("豆瓣评分：7.9 分（123 人评价）", block_texts)
+        self.assertEqual(
+            captured.get("text"),
+            "媒体：喜人奇妙夜3（2026，电视剧）\n豆瓣评分：7.9 分（123 人评价）",
+        )
+        self.assertNotIn("rich_message", captured)
 
-    def test_notice_rich_escapes_html(self):
-        """片名中的尖括号与 & 必须转义，不能破坏富文本结构。"""
+    def test_notice_content_keeps_raw_text_for_host_rendering(self):
+        """结构化字段保留原始文本，由宿主按渠道统一转义。"""
         state = {
             "entries": {},
             "pending_notices": [
@@ -1213,10 +1220,37 @@ class DoubanScoreWatchTestCase(unittest.TestCase):
         captured = {}
         self.plugin.post_message = lambda **kwargs: captured.update(kwargs)
         self.plugin._flush_notices(state)
-        rich = captured["rich_message"]
-        self.assertIn("A&amp;B", rich)
-        self.assertIn("&lt;测试&gt;", rich)
-        self.assertNotIn("<测试>", rich)
+        content = captured["rich_content"]
+        self.assertEqual(content.title, "【豆瓣开分】A&B 8.0 分")
+        self.assertEqual(content.blocks[0].text, "媒体：<测试>（2026，电视剧）")
+        self.assertEqual(captured["text"], "媒体：<测试>（2026，电视剧）")
+
+    def test_open_and_change_queue_structured_content(self):
+        """开分与变动入队时写入对应通知类型与结构化字段。"""
+        entry = self._entry(bindings=[self._binding()])
+        state = {"entries": {entry["key"]: entry}, "pending_notices": []}
+        client = FakeClient(
+            {"title": "风起天南", "year": "2020", "rating": 7.9, "votes": 67042}
+        )
+        self.plugin._check_entry(entry, client, state)
+        notice = state["pending_notices"][0]
+        self.assertEqual(notice["notice_type"], "score_open")
+        self.assertEqual(notice["content"]["fields"][0]["label"], "媒体")
+        self.assertEqual(notice["content"]["fields"][2]["value"], "7.9 分（67042 人评价）")
+        self.assertEqual(
+            notice["content"]["links"][0]["url"],
+            "https://movie.douban.com/subject/34925294/",
+        )
+
+    def test_get_notification_types_declares_samples(self):
+        """通知类型声明纯静态且样本完整。"""
+        types = self.plugin.get_notification_types()
+        self.assertEqual([item.type for item in types], ["score_open", "score_change"])
+        for item in types:
+            self.assertTrue(item.name)
+            self.assertIsNotNone(item.sample)
+            self.assertIsNotNone(item.sample.content)
+            self.assertTrue(item.sample.title)
 
     def test_notice_retry_backoff_and_limit(self):
         """通知失败按次数退避，达到上限后丢弃。"""

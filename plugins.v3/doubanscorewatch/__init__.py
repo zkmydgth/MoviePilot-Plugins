@@ -16,11 +16,17 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from apscheduler.triggers.cron import CronTrigger
 
-import html as html_lib
-
 from app.plugins import _PluginBase
 from app.runtime.log import logger
 from app.schemas import MessageType
+from app.sdk.notification import (
+    NotificationBlock,
+    NotificationContent,
+    NotificationField,
+    NotificationLink,
+    PluginNotificationSample,
+    PluginNotificationType,
+)
 
 from .douban_api import DoubanScoreClient
 from .matcher import (
@@ -37,28 +43,79 @@ from .matcher import (
 from .version import VERSION
 
 
-def _rich_notification(title: Any, text: Any) -> str:
-    """
-    生成与特效字幕监控 / 保种空间守护一致的 HTML 富文本通知。
+#: 开分通知类型
+NOTICE_TYPE_OPEN = "score_open"
+#: 评分变动通知类型
+NOTICE_TYPE_CHANGE = "score_change"
 
-    标题作为 h3，正文按行拆成段落并以分隔线隔开；告警与失败行加粗。
-    与纯文本 text 信息量相同，动态内容统一做 HTML 转义，避免片名或
-    豆瓣条目名里的尖括号破坏排版。
+
+def _text_content(title: str, text: str) -> NotificationContent:
+    """
+    把纯文本通知整理为结构化内容，保证纯文本回退与富文本信息量一致。
 
     :param title: 通知标题
-    :param text: 通知正文（纯文本）
-    :return: rich_message 的 HTML 文本
+    :param text: 通知正文
+    :return: 结构化通知内容
     """
-    parts = [f"<h3>{html_lib.escape(str(title or '豆瓣开分通知'))}</h3>"]
-    lines = [line for line in str(text or "").splitlines() if line.strip()]
-    if lines:
-        parts.append("<hr/>")
-        for line in lines:
-            if line.startswith(("⚠️", "执行失败", "失败")):
-                parts.append(f"<p><b>{html_lib.escape(line)}</b></p>")
-            else:
-                parts.append(f"<p>{html_lib.escape(line)}</p>")
-    return "\n".join(parts)
+    blocks = [
+        NotificationBlock(text=line)
+        for line in str(text or "").splitlines()
+        if line.strip()
+    ]
+    return NotificationContent(title=title, blocks=blocks)
+
+
+def _content_from_dict(
+    data: Any, title: str, text: str
+) -> NotificationContent:
+    """
+    从队列持久化的结构化数据恢复通知内容，缺失时按纯文本回退。
+
+    :param data: 队列中保存的 NotificationContent.to_dict() 结果
+    :param title: 通知标题
+    :param text: 通知纯文本正文
+    :return: 结构化通知内容
+    """
+    if not isinstance(data, dict):
+        return _text_content(title, text)
+    blocks = [
+        NotificationBlock(
+            title=item.get("title"),
+            text=item.get("text"),
+            collapsed=bool(item.get("collapsed")),
+        )
+        for item in data.get("blocks") or []
+        if isinstance(item, dict)
+    ]
+    fields = [
+        NotificationField(
+            label=str(item.get("label") or ""),
+            value=str(item.get("value") or ""),
+            full_width=bool(item.get("full_width")),
+        )
+        for item in data.get("fields") or []
+        if isinstance(item, dict)
+    ]
+    links: List[NotificationLink] = []
+    for item in data.get("links") or []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            links.append(
+                NotificationLink(
+                    label=str(item.get("label") or ""),
+                    url=str(item.get("url") or ""),
+                )
+            )
+        except ValueError:
+            continue
+    return NotificationContent(
+        title=data.get("title") or title,
+        blocks=blocks,
+        fields=fields,
+        links=links,
+        footer=data.get("footer"),
+    )
 
 
 class DoubanScoreWatch(_PluginBase):
@@ -160,6 +217,72 @@ class DoubanScoreWatch(_PluginBase):
     def get_state(self) -> bool:
         """获取插件启用状态。"""
         return self._enabled
+
+    @staticmethod
+    def get_notification_types() -> List[PluginNotificationType]:
+        """声明插件会发送的通知类型与预览样本。"""
+        sample_fields = [
+            NotificationField("媒体", "示例剧集（2026，电视剧）", full_width=True),
+            NotificationField("豆瓣条目", "示例剧集（2026）"),
+            NotificationField("豆瓣评分", "8.1 分（1200 人评价）"),
+            NotificationField(
+                "首次观测",
+                "2026-01-01（插件首次读到有效评分的日期，非豆瓣官方开分日）",
+                full_width=True,
+            ),
+            NotificationField("关联订阅季", "S1"),
+        ]
+        sample_text = (
+            "媒体：示例剧集（2026，电视剧）\n"
+            "豆瓣条目：示例剧集（2026）\n"
+            "豆瓣评分：8.1 分（1200 人评价）\n"
+            "首次观测：2026-01-01（插件首次读到有效评分的日期，非豆瓣官方开分日）\n"
+            "关联订阅季：S1\n"
+            "豆瓣链接：https://movie.douban.com/subject/1000001/"
+        )
+        open_content = NotificationContent(
+            title="【豆瓣开分】示例剧集 8.1 分",
+            fields=sample_fields,
+            links=[NotificationLink("豆瓣链接", "https://movie.douban.com/subject/1000001/")],
+        )
+        change_content = NotificationContent(
+            title="【豆瓣评分变动】示例剧集 8.3 分",
+            blocks=[NotificationBlock(text="豆瓣评分发生变化：")],
+            fields=[
+                NotificationField("媒体", "示例剧集（2026，电视剧）", full_width=True),
+                NotificationField("豆瓣条目", "示例剧集（2026）"),
+                NotificationField("豆瓣评分", "8.3 分（1500 人评价）"),
+                NotificationField(
+                    "首次观测",
+                    "2026-01-01（插件首次读到有效评分的日期，非豆瓣官方开分日）",
+                    full_width=True,
+                ),
+                NotificationField("关联订阅季", "S1"),
+            ],
+            links=[NotificationLink("豆瓣链接", "https://movie.douban.com/subject/1000001/")],
+        )
+        return [
+            PluginNotificationType(
+                type=NOTICE_TYPE_OPEN,
+                name="豆瓣开分",
+                description="追踪资源首次读到有效评分时发送。",
+                sample=PluginNotificationSample(
+                    title="【豆瓣开分】示例剧集 8.1 分",
+                    text=sample_text,
+                    content=open_content,
+                ),
+            ),
+            PluginNotificationType(
+                type=NOTICE_TYPE_CHANGE,
+                name="评分变动",
+                description="已开分资源的豆瓣评分变动超过阈值时发送。",
+                sample=PluginNotificationSample(
+                    title="【豆瓣评分变动】示例剧集 8.3 分",
+                    text="豆瓣评分发生变化：\n" + sample_text.replace("8.1 分（1200 人评价）", "8.3 分（1500 人评价）"),
+                    content=change_content,
+                ),
+            ),
+        ]
 
     @staticmethod
     def get_command() -> List[Dict[str, Any]]:
@@ -1875,19 +1998,42 @@ class DoubanScoreWatch(_PluginBase):
         """把开分通知放入待发送队列。"""
         title = f"【豆瓣开分】{entry.get('title')} {binding.get('rating')} 分"
         text = self._notice_text(entry, binding, change=False)
-        self._enqueue(state, title, text)
+        content = self._notice_content(title, entry, binding, change=False)
+        self._enqueue(
+            state, title, text, notice_type=NOTICE_TYPE_OPEN, content=content
+        )
 
     def _queue_change_notice(self, state: Dict[str, Any], entry: Dict[str, Any], binding: Dict[str, Any]) -> None:
         """把评分变化通知放入待发送队列。"""
         title = f"【豆瓣评分变动】{entry.get('title')} {binding.get('rating')} 分"
         text = self._notice_text(entry, binding, change=True)
-        self._enqueue(state, title, text)
+        content = self._notice_content(title, entry, binding, change=True)
+        self._enqueue(
+            state, title, text, notice_type=NOTICE_TYPE_CHANGE, content=content
+        )
 
-    def _enqueue(self, state: Dict[str, Any], title: str, text: str) -> None:
-        """写入待发送通知队列。"""
+    def _enqueue(
+        self,
+        state: Dict[str, Any],
+        title: str,
+        text: str,
+        notice_type: str = NOTICE_TYPE_OPEN,
+        content: Optional[NotificationContent] = None,
+    ) -> None:
+        """
+        写入待发送通知队列。
+
+        :param state: 插件状态
+        :param title: 通知标题
+        :param text: 通知纯文本正文
+        :param notice_type: 通知类型，供插件通知模板区分场景
+        :param content: 可选结构化内容，省略时由纯文本逐行生成
+        """
         notice = {
             "title": title,
             "text": text,
+            "notice_type": notice_type,
+            "content": (content or _text_content(title, text)).to_dict(),
             "time": datetime.now().strftime("%Y-%m-%d %H:%M"),
             "attempts": 0,
             "next_try": "",
@@ -1921,12 +2067,16 @@ class DoubanScoreWatch(_PluginBase):
             try:
                 notice_title = str(notice.get("title") or "豆瓣开分通知")
                 notice_text = str(notice.get("text") or "")
+                notice_type = str(notice.get("notice_type") or NOTICE_TYPE_OPEN)
+                content = _content_from_dict(
+                    notice.get("content"), notice_title, notice_text
+                )
                 self.post_message(
                     mtype=MessageType.Plugin,
                     title=notice_title,
                     text=notice_text,
-                    rich_message=_rich_notification(notice_title, notice_text),
-                    rich_message_format="html",
+                    rich_content=content,
+                    notice_type=notice_type,
                 )
             except Exception as error:  # noqa: BLE001 - 单条失败按退避重试
                 logger.warning(f"【豆瓣开分】通知发送失败：{error}")
@@ -1975,6 +2125,56 @@ class DoubanScoreWatch(_PluginBase):
         if change:
             lines.insert(0, "豆瓣评分发生变化：")
         return "\n".join(lines)
+
+    def _notice_content(
+        self,
+        title: str,
+        entry: Dict[str, Any],
+        binding: Dict[str, Any],
+        change: bool,
+    ) -> NotificationContent:
+        """
+        生成通知的结构化内容，字段与纯文本正文一一对应。
+
+        :param title: 通知标题
+        :param entry: 追踪条目
+        :param binding: 豆瓣绑定
+        :param change: 是否为评分变动通知
+        :return: 结构化通知内容
+        """
+        seasons = "、".join(f"S{item}" for item in entry.get("seasons") or []) or "未知"
+        douban_title = str(binding.get("title") or binding.get("douban_id"))
+        if binding.get("year"):
+            douban_title = f"{douban_title}（{binding.get('year')}）"
+        blocks = [NotificationBlock(text="豆瓣评分发生变化：")] if change else []
+        return NotificationContent(
+            title=title,
+            blocks=blocks,
+            fields=[
+                NotificationField(
+                    "媒体",
+                    f"{entry.get('title')}（{entry.get('year') or '年份未知'}，{entry.get('type')}）",
+                    full_width=True,
+                ),
+                NotificationField("豆瓣条目", douban_title),
+                NotificationField(
+                    "豆瓣评分",
+                    f"{binding.get('rating')} 分（{binding.get('votes')} 人评价）",
+                ),
+                NotificationField(
+                    "首次观测",
+                    f"{binding.get('first_seen') or '未知'}"
+                    "（插件首次读到有效评分的日期，非豆瓣官方开分日）",
+                    full_width=True,
+                ),
+                NotificationField("关联订阅季", seasons),
+            ],
+            links=[
+                NotificationLink(
+                    "豆瓣链接", self._DOUBAN_URL.format(binding.get("douban_id"))
+                )
+            ],
+        )
 
     def _in_quiet(self, now: datetime) -> bool:
         """判断当前是否处于静默时段；只填一侧时，另一侧按 00:00 / 23:59 处理。"""
