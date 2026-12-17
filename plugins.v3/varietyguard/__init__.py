@@ -52,7 +52,6 @@
 """
 
 import dataclasses
-import html as html_lib
 import re
 import threading
 import time
@@ -64,6 +63,13 @@ from app.plugins import _PluginBase
 from app.runtime.log import logger
 from app.schemas.types import EventType, MessageType
 from app.sdk.events import Event, eventmanager
+from app.sdk.notification import (
+    NotificationBlock,
+    NotificationContent,
+    NotificationField,
+    PluginNotificationSample,
+    PluginNotificationType,
+)
 
 # 可选能力（词表同步）的宿主依赖：缺失时仅关闭该能力，不影响过滤主链。
 try:  # pragma: no cover - 宿主版本差异分支
@@ -83,28 +89,20 @@ except Exception:  # noqa: BLE001 - 兼容不提供该调度门面的宿主
 from .version import VERSION
 
 
-def _rich_notification(title: Any, text: Any) -> str:
+def _text_content(title: str, text: str) -> NotificationContent:
     """
-    生成与特效字幕监控 / 保种空间守护一致的 HTML 富文本通知。
-
-    标题作为 h3，正文按行拆成段落并以分隔线隔开；告警与失败行加粗。
-    与纯文本 text 信息量相同，动态内容统一做 HTML 转义，避免片名或
-    文件名里的尖括号破坏排版。
+    把逐行纯文本通知整理为结构化内容。
 
     :param title: 通知标题
-    :param text: 通知正文（纯文本）
-    :return: rich_message 的 HTML 文本
+    :param text: 通知纯文本正文
+    :return: 结构化通知内容
     """
-    parts = [f"<h3>{html_lib.escape(str(title or '综艺正片守卫'))}</h3>"]
-    lines = [line for line in str(text or "").splitlines() if line.strip()]
-    if lines:
-        parts.append("<hr/>")
-        for line in lines:
-            if line.startswith(("⚠️", "执行失败", "失败")):
-                parts.append(f"<p><b>{html_lib.escape(line)}</b></p>")
-            else:
-                parts.append(f"<p>{html_lib.escape(line)}</p>")
-    return "\n".join(parts)
+    blocks = [
+        NotificationBlock(text=line)
+        for line in str(text or "").splitlines()
+        if line.strip()
+    ]
+    return NotificationContent(title=title, blocks=blocks)
 
 
 # ============================ 默认配置 ============================
@@ -469,6 +467,117 @@ class VarietyGuard(_PluginBase):
         """返回插件启用状态。"""
         return self._enabled
 
+    @staticmethod
+    def get_notification_types() -> List[PluginNotificationType]:
+        """声明插件会发送的通知类型与预览样本。"""
+        skip_content = NotificationContent(
+            title="【综艺正片守卫】已跳过 1 个非正片文件",
+            fields=[
+                NotificationField("媒体", "示例综艺 第1季", full_width=True),
+                NotificationField("跳过非正片", "1 个"),
+                NotificationField("保留正片", "2 个"),
+            ],
+            blocks=[NotificationBlock(title="示例综艺.先导片.S01E01.mkv", text="命中：先导")],
+            footer="被跳过的文件留在下载目录，不影响做种",
+        )
+        full_skip_content = NotificationContent(
+            title="【综艺正片守卫】本批次 2 个候选均为非正片，已跳过",
+            fields=[
+                NotificationField("媒体", "示例综艺 第1季", full_width=True),
+                NotificationField("跳过非正片", "2 个"),
+                NotificationField("保留正片", "0 个"),
+            ],
+            blocks=[
+                NotificationBlock(
+                    text="本批次 2 个候选全部命中非正片词，没有保留正片文件"
+                    "（同一包内若有正片仍会正常入库）。如属误判，请调整词表或先开试运行。"
+                ),
+                NotificationBlock(title="示例综艺.先导片.S01E01.mkv", text="命中：先导"),
+            ],
+        )
+        patch_degraded_content = _text_content(
+            "【综艺正片守卫】已降级为整理计划过滤",
+            "原因：宿主方法改名\n"
+            "影响：非正片仍会被跳过、不会进片库；但每个被跳过的文件会在整理历史里各留一条失败记录，并计入失败重试计数。\n"
+            "处理：多为 MoviePilot 升级后宿主方法改名所致，等插件适配更新即可；不想留下失败记录时可临时停用本插件。",
+        )
+        patch_failed_content = _text_content(
+            "【综艺正片守卫】补丁未生效，非正片不会被跳过",
+            "原因：宿主方法改名\n"
+            "影响：过滤当前完全未生效，母带/陪看/特辑等非正片会被当正片入库，带集号的衍生文件还会抢占正片的集号。\n"
+            "处理：请检查 MoviePilot 版本与插件详情页的补丁状态，确认后重装或回滚插件版本。",
+        )
+        stats_content = _text_content(
+            "【综艺正片守卫】运行统计",
+            "启用：是\n试运行：否\n累计跳过：12 个文件\n歧义词因集号保留：1 个文件",
+        )
+        reset_content = _text_content(
+            "【综艺正片守卫】统计已重置", "跳过统计与记录已清空。"
+        )
+        return [
+            PluginNotificationType(
+                type="skip",
+                name="跳过非正片",
+                description="整理批次中跳过了部分非正片文件时发送。",
+                sample=PluginNotificationSample(
+                    title="【综艺正片守卫】已跳过 1 个非正片文件",
+                    text="媒体：示例综艺 第1季\n跳过 1 个非正片文件、保留 2 个正片文件\n- 示例综艺.先导片.S01E01.mkv（命中：先导）",
+                    content=skip_content,
+                ),
+            ),
+            PluginNotificationType(
+                type="full_skip",
+                name="整批无正片",
+                description="整理批次内所有候选均为非正片时强制发送。",
+                sample=PluginNotificationSample(
+                    title="【综艺正片守卫】本批次 2 个候选均为非正片，已跳过",
+                    text="媒体：示例综艺 第1季\n本批次 2 个候选全部命中非正片词，没有保留正片文件\n"
+                    "- 示例综艺.先导片.S01E01.mkv（命中：先导）",
+                    content=full_skip_content,
+                ),
+            ),
+            PluginNotificationType(
+                type="patch_degraded",
+                name="补丁降级告警",
+                description="候选接缝不可用、回落到整理计划过滤时发送一次。",
+                sample=PluginNotificationSample(
+                    title="【综艺正片守卫】已降级为整理计划过滤",
+                    text="原因：宿主方法改名\n影响：非正片仍会被跳过、不会进片库",
+                    content=patch_degraded_content,
+                ),
+            ),
+            PluginNotificationType(
+                type="patch_failed",
+                name="补丁失效告警",
+                description="过滤补丁完全未生效时发送一次。",
+                sample=PluginNotificationSample(
+                    title="【综艺正片守卫】补丁未生效，非正片不会被跳过",
+                    text="原因：宿主方法改名\n影响：过滤当前完全未生效",
+                    content=patch_failed_content,
+                ),
+            ),
+            PluginNotificationType(
+                type="stats",
+                name="运行统计",
+                description="执行 /varietyguard_status 命令时发送。",
+                sample=PluginNotificationSample(
+                    title="【综艺正片守卫】运行统计",
+                    text="启用：是\n试运行：否\n累计跳过：12 个文件",
+                    content=stats_content,
+                ),
+            ),
+            PluginNotificationType(
+                type="stats_reset",
+                name="统计已重置",
+                description="执行 /varietyguard_reset 命令后发送。",
+                sample=PluginNotificationSample(
+                    title="【综艺正片守卫】统计已重置",
+                    text="跳过统计与记录已清空。",
+                    content=reset_content,
+                ),
+            ),
+        ]
+
     def stop_service(self) -> None:
         """卸载候选过滤补丁，并让可能残留的补丁层失效。"""
         # 先关开关：即使补丁层因其它插件压在顶层而摘不下来，也不会继续过滤。
@@ -709,8 +818,8 @@ class VarietyGuard(_PluginBase):
                 mtype=MessageType.Plugin,
                 title=title,
                 text=text,
-                rich_message=_rich_notification(title, text),
-                rich_message_format="html",
+                rich_content=_text_content(title, text),
+                notice_type="patch_degraded" if level == "degraded" else "patch_failed",
             )
         except Exception as err:  # pragma: no cover - 通知失败不得影响整理
             logger.error("【综艺正片守卫】发送补丁告警失败：%s", err)
@@ -1365,12 +1474,32 @@ class VarietyGuard(_PluginBase):
                     "（被跳过的文件留在下载目录，不影响做种）：\n"
                 )
             notice_text = head + "\n".join(lines) + more + dedupe_note
+            blocks = [NotificationBlock(text=head.strip())]
+            blocks.extend(
+                NotificationBlock(title=name, text=f"命中：{keyword}")
+                for name, keyword in skipped[:10]
+            )
+            footer_parts = [
+                part.strip()
+                for part in (more, dedupe_note)
+                if part and part.strip()
+            ]
+            content = NotificationContent(
+                title=title_text,
+                blocks=blocks,
+                fields=[
+                    NotificationField("媒体", title, full_width=True),
+                    NotificationField("跳过非正片", f"{len(skipped)} 个"),
+                    NotificationField("保留正片", f"{0 if full_skip else kept} 个"),
+                ],
+                footer=" ".join(footer_parts) or None,
+            )
             self.post_message(
                 mtype=MessageType.Plugin,
                 title=title_text,
                 text=notice_text,
-                rich_message=_rich_notification(title_text, notice_text),
-                rich_message_format="html",
+                rich_content=content,
+                notice_type="full_skip" if full_skip else "skip",
             )
         except Exception as err:  # pragma: no cover - 通知失败不得影响整理
             logger.error("【综艺正片守卫】发送通知失败：%s", err)
@@ -1691,8 +1820,8 @@ class VarietyGuard(_PluginBase):
                 mtype=MessageType.Plugin,
                 title=title,
                 text=text,
-                rich_message=_rich_notification(title, text),
-                rich_message_format="html",
+                rich_content=_text_content(title, text),
+                notice_type="stats",
             )
         elif action == "varietyguard_reset":
             self.save_data(DATA_KEY_STATS, {})
@@ -1703,8 +1832,8 @@ class VarietyGuard(_PluginBase):
                 mtype=MessageType.Plugin,
                 title=title,
                 text=text,
-                rich_message=_rich_notification(title, text),
-                rich_message_format="html",
+                rich_content=_text_content(title, text),
+                notice_type="stats_reset",
             )
 
     def _stats_text(self) -> str:

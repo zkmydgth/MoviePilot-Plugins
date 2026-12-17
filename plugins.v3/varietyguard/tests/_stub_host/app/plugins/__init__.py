@@ -87,7 +87,7 @@ class _PluginBase:
                 "mtype": mtype,
                 "title": title,
                 "text": text,
-                "rich_message": kwargs.get("rich_message"),
-                "rich_message_format": kwargs.get("rich_message_format"),
+                "rich_content": kwargs.get("rich_content"),
+                "notice_type": kwargs.get("notice_type"),
             }
         )

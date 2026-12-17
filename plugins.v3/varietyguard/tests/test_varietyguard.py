@@ -337,10 +337,12 @@ class VarietyGuardTestCase(unittest.TestCase):
         self.assertEqual(len(self.plugin.sent_messages), 1)
         self.assertIn("跳过", self.plugin.sent_messages[0]["title"])
         message = self.plugin.sent_messages[0]
-        self.assertEqual(message.get("rich_message_format"), "html")
-        rich = message.get("rich_message") or ""
-        self.assertIn("<h3>", rich)
-        self.assertIn(message["title"], rich)
+        self.assertEqual(message.get("notice_type"), "skip")
+        content = message.get("rich_content")
+        self.assertIsNotNone(content)
+        self.assertEqual(content.title, message["title"])
+        self.assertEqual(content.fields[0].value, "现在就出发 (2023)")
+        self.assertEqual(content.fields[1].value, "1 个")
 
     def test_full_skip_notifies_even_when_switch_off(self):
         """本批次一个正片都没保留时必须发通知（即使通知开关关闭），并单独计数。"""
