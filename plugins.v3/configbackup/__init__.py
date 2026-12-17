@@ -1,6 +1,5 @@
 import glob
 import hashlib
-import html as html_lib
 import json
 import os
 import posixpath
@@ -28,6 +27,13 @@ from app.plugins import _PluginBase
 from app.schemas import MessageType
 from app.schemas.types import EventType
 from app.sdk.events import eventmanager
+from app.sdk.notification import (
+    NotificationBlock,
+    NotificationContent,
+    NotificationField,
+    PluginNotificationSample,
+    PluginNotificationType,
+)
 
 from .version import VERSION
 from .guard import BackupGuard, count_daily_runs
@@ -35,28 +41,20 @@ from .webdav_client import WebDAVClient, WebDAVError
 from app.sdk.string import StringUtils
 
 
-def _rich_notification(title: Any, text: Any) -> str:
+def _text_content(title: str, text: str) -> NotificationContent:
     """
-    生成与特效字幕监控 / 保种空间守护一致的 HTML 富文本通知。
-
-    标题作为 h3，正文按行拆成段落并以分隔线隔开；告警与失败行加粗。
-    与纯文本 text 信息量相同，动态内容统一做 HTML 转义，避免备份文件名
-    或错误信息里的尖括号破坏排版。
+    把逐行纯文本通知整理为结构化内容。
 
     :param title: 通知标题
-    :param text: 通知正文（纯文本）
-    :return: rich_message 的 HTML 文本
+    :param text: 通知纯文本正文
+    :return: 结构化通知内容
     """
-    parts = [f"<h3>{html_lib.escape(str(title or '配置备份'))}</h3>"]
-    lines = [line for line in str(text or "").splitlines() if line.strip()]
-    if lines:
-        parts.append("<hr/>")
-        for line in lines:
-            if line.startswith(("⚠️", "执行失败", "失败")):
-                parts.append(f"<p><b>{html_lib.escape(line)}</b></p>")
-            else:
-                parts.append(f"<p>{html_lib.escape(line)}</p>")
-    return "\n".join(parts)
+    blocks = [
+        NotificationBlock(text=line)
+        for line in str(text or "").splitlines()
+        if line.strip()
+    ]
+    return NotificationContent(title=title, blocks=blocks)
 
 
 try:  # 加密是可选能力：宿主环境缺 cryptography 时只禁用加密，不影响明文备份
@@ -398,6 +396,81 @@ class ConfigBackup(_PluginBase):
     def get_state(self) -> bool:
         """获取插件启用状态。"""
         return self._enabled
+
+    @staticmethod
+    def get_notification_types() -> List[PluginNotificationType]:
+        """声明插件会发送的通知类型与预览样本。"""
+        backup_ok = _text_content("【配置备份完成】", "已备份 3 项；上传 WebDAV 成功")
+        backup_fail = _text_content("【配置备份失败】", "目录 <A&B> 不可写")
+        restore_done = _text_content("【配置还原完成】", "系统配置还原成功（3 项）")
+        guard_paused = NotificationContent(
+            title="【配置备份已暂停】备份数量异常",
+            fields=[
+                NotificationField("备份份数", "31 份"),
+                NotificationField("预期上限", "30 份"),
+                NotificationField("当前定时", "0 3 * * *（每天约 1 次）"),
+            ],
+            blocks=[
+                NotificationBlock(
+                    text="数量正常就继续备份；数量异常请把「定时触发」改成 0 3 * * *（每天 3 点一次），保存后自动恢复。"
+                )
+            ],
+        )
+        guard_decision = _text_content("【配置备份】", "已恢复自动备份；数量上限调整为 46 份。")
+        return [
+            PluginNotificationType(
+                type="backup_success",
+                name="备份完成",
+                description="配置备份成功时发送。",
+                sample=PluginNotificationSample(
+                    title="【配置备份完成】",
+                    text="已备份 3 项；上传 WebDAV 成功",
+                    content=backup_ok,
+                ),
+            ),
+            PluginNotificationType(
+                type="backup_failed",
+                name="备份失败",
+                description="配置备份失败时发送。",
+                sample=PluginNotificationSample(
+                    title="【配置备份失败】",
+                    text="目录 <A&B> 不可写",
+                    content=backup_fail,
+                ),
+            ),
+            PluginNotificationType(
+                type="restore_done",
+                name="配置还原完成",
+                description="配置还原成功后发送。",
+                sample=PluginNotificationSample(
+                    title="【配置还原完成】",
+                    text="系统配置还原成功（3 项）",
+                    content=restore_done,
+                ),
+            ),
+            PluginNotificationType(
+                type="guard_paused",
+                name="备份数量异常暂停",
+                description="备份份数超过预期上限、暂停自动备份时发送。",
+                sample=PluginNotificationSample(
+                    title="【配置备份已暂停】备份数量异常",
+                    text="检测到 31 份备份，超过预期上限 30 份（保留设置 10 份 / 30 天），已暂停自动备份。\n"
+                    "当前定时：0 3 * * *（每天约 1 次）\n"
+                    "数量正常就继续备份；数量异常请把「定时触发」改成 0 3 * * *（每天 3 点一次），保存后自动恢复。",
+                    content=guard_paused,
+                ),
+            ),
+            PluginNotificationType(
+                type="guard_decision",
+                name="数量兜底按钮回执",
+                description="处理备份数量兜底通知按钮回调后发送。",
+                sample=PluginNotificationSample(
+                    title="【配置备份】",
+                    text="已恢复自动备份；数量上限调整为 46 份。",
+                    content=guard_decision,
+                ),
+            ),
+        ]
 
     @staticmethod
     def get_command() -> List[Dict[str, Any]]:
@@ -1639,8 +1712,8 @@ class ConfigBackup(_PluginBase):
                             mtype=self.__notify_mtype(),
                             title="【配置还原完成】",
                             text=msg,
-                            rich_message=_rich_notification("【配置还原完成】", msg),
-                            rich_message_format="html",
+                            rich_content=_text_content("【配置还原完成】", msg),
+                            notice_type="restore_done",
                         )
                     full_msg = f"还原前已自动备份当前状态（{bk_msg}）。{msg}" if bk_ok else msg
                     return {"success": ok, "message": full_msg, "data": None}
@@ -2971,12 +3044,25 @@ class ConfigBackup(_PluginBase):
             },
         ]]
         try:
+            content = NotificationContent(
+                title=title,
+                fields=[
+                    NotificationField("备份份数", f"{count} 份"),
+                    NotificationField("预期上限", f"{guard.ceiling()} 份"),
+                    NotificationField("当前定时", schedule),
+                ],
+                blocks=[
+                    NotificationBlock(
+                        text="数量正常就继续备份；数量异常请把「定时触发」改成 0 3 * * *（每天 3 点一次），保存后自动恢复。"
+                    )
+                ],
+            )
             self.post_message(
                 mtype=self.__notify_mtype(),
                 title=title,
                 text=text,
-                rich_message=_rich_notification(title, text),
-                rich_message_format="html",
+                rich_content=content,
+                notice_type="guard_paused",
                 buttons=buttons,
             )
         except Exception as e:
@@ -3058,8 +3144,8 @@ class ConfigBackup(_PluginBase):
                 mtype=self.__notify_mtype(),
                 title="【配置备份】",
                 text=message,
-                rich_message=_rich_notification("【配置备份】", message),
-                rich_message_format="html",
+                rich_content=_text_content("【配置备份】", message),
+                notice_type="guard_decision",
                 **{key: value for key, value in context.items() if value},
             )
             logger.info(f"备份数量兜底按钮回调：{decision} -> {ok}")
@@ -3093,8 +3179,8 @@ class ConfigBackup(_PluginBase):
                     mtype=self.__notify_mtype(),
                     title=title,
                     text=msg,
-                    rich_message=_rich_notification(title, msg),
-                    rich_message_format="html",
+                    rich_content=_text_content(title, msg),
+                    notice_type="backup_success" if success else "backup_failed",
                 )
             except Exception as e:
                 logger.error(f"发送备份通知失败: {e}")
