@@ -19,7 +19,6 @@ TgSignin —— Telegram 多账号自动签到（MoviePilot V3 插件）。
 from __future__ import annotations
 
 import asyncio
-import html as html_lib
 import os
 import re
 import threading
@@ -36,6 +35,13 @@ from app.runtime.config import settings
 from app.runtime.log import logger
 from app.schemas.types import EventType, MessageType
 from app.sdk.events import Event, eventmanager
+from app.sdk.notification import (
+    NotificationBlock,
+    NotificationContent,
+    NotificationField,
+    PluginNotificationSample,
+    PluginNotificationType,
+)
 
 from .core.config import (
     DEFAULT_ACCOUNTS_TEXT,
@@ -125,28 +131,20 @@ from .version import VERSION
 __all__ = ["TgSignin"]
 
 
-def _rich_notification(title: Any, text: Any) -> str:
+def _text_content(title: str, text: str) -> NotificationContent:
     """
-    生成与特效字幕监控 / 保种空间守护一致的 HTML 富文本通知。
-
-    标题作为 h3，正文按行拆成段落并以分隔线隔开；告警与失败行加粗。
-    与纯文本 text 信息量相同，动态内容统一做 HTML 转义，避免账号显示名
-    或 Telegram 回复里的尖括号破坏排版。
+    把逐行纯文本通知整理为结构化内容。
 
     :param title: 通知标题
-    :param text: 通知正文（纯文本）
-    :return: rich_message 的 HTML 文本
+    :param text: 通知纯文本正文
+    :return: 结构化通知内容
     """
-    parts = [f"<h3>{html_lib.escape(str(title or 'Telegram 签到'))}</h3>"]
-    lines = [line for line in str(text or "").splitlines() if line.strip()]
-    if lines:
-        parts.append("<hr/>")
-        for line in lines:
-            if line.startswith(("⚠️", "执行失败", "失败")):
-                parts.append(f"<p><b>{html_lib.escape(line)}</b></p>")
-            else:
-                parts.append(f"<p>{html_lib.escape(line)}</p>")
-    return "\n".join(parts)
+    blocks = [
+        NotificationBlock(text=line)
+        for line in str(text or "").splitlines()
+        if line.strip()
+    ]
+    return NotificationContent(title=title, blocks=blocks)
 
 
 def _short(value: Any, limit: int = 80) -> str:
@@ -763,6 +761,7 @@ class TgSignin(_PluginBase):
                         mtype=MessageType.Plugin,
                         title="【Telegram 登录】",
                         text="签到任务正在执行，本次登录动作未执行；稍后重新保存一次即可。",
+                        notice_type="login_notice",
                     )
                 except Exception as error:  # pylint: disable=broad-except
                     logger.error("【TgSignin】登录动作跳过通知发送出错：%s", error)
@@ -818,6 +817,7 @@ class TgSignin(_PluginBase):
                         mtype=MessageType.Plugin,
                         title="【Telegram 登录】",
                         text=f"{account.display()} {action} 失败：{message}",
+                        notice_type="login_notice",
                     )
                 except Exception as error:  # pylint: disable=broad-except
                     logger.error("【TgSignin】登录失败通知发送出错：%s", error)
@@ -829,6 +829,65 @@ class TgSignin(_PluginBase):
         :return bool: 是否启用
         """
         return self._enabled
+
+    @staticmethod
+    def get_notification_types() -> List[PluginNotificationType]:
+        """声明插件会发送的通知类型与预览样本。"""
+        signin_content = _text_content(
+            "【Telegram 自动签到】", "账号A：成功\n账号B：失败"
+        )
+        login_content = _text_content(
+            "【Telegram 登录】", "账号A 确认登录 失败：验证码错误"
+        )
+        command_content = _text_content(
+            "Telegram 群组列表", "账号A：示例群组（100000001）"
+        )
+        status_content = _text_content(
+            "【Telegram 签到状态】",
+            "账号 2 个 / 目标 3 条\n最近一次：2026-01-01 09:00（定时）2/2 成功",
+        )
+        return [
+            PluginNotificationType(
+                type="signin_result",
+                name="签到结果",
+                description="按通知方式生成并发送签到汇总结果。",
+                sample=PluginNotificationSample(
+                    title="【Telegram 自动签到】",
+                    text="账号A：成功\n账号B：失败",
+                    content=signin_content,
+                ),
+            ),
+            PluginNotificationType(
+                type="login_notice",
+                name="登录动作提醒",
+                description="登录动作被跳过或失败时发送。",
+                sample=PluginNotificationSample(
+                    title="【Telegram 登录】",
+                    text="账号A 确认登录 失败：验证码错误",
+                    content=login_content,
+                ),
+            ),
+            PluginNotificationType(
+                type="command_reply",
+                name="命令回复",
+                description="响应 /tgsignin、/tggroups、/tglogin 等命令时发送。",
+                sample=PluginNotificationSample(
+                    title="Telegram 群组列表",
+                    text="账号A：示例群组（100000001）",
+                    content=command_content,
+                ),
+            ),
+            PluginNotificationType(
+                type="status",
+                name="签到状态",
+                description="响应 /tgsignin_status 状态查询时发送。",
+                sample=PluginNotificationSample(
+                    title="【Telegram 签到状态】",
+                    text="账号 2 个 / 目标 3 条\n最近一次：2026-01-01 09:00（定时）2/2 成功",
+                    content=status_content,
+                ),
+            ),
+        ]
 
     def stop_service(self) -> None:
         """
@@ -2574,21 +2633,32 @@ class TgSignin(_PluginBase):
         self._raw_config = payload
         self.update_config(payload)
 
-    def _notify(self, title: Any, text: Any, **kwargs: Any) -> None:
+    def _notify(
+        self,
+        title: Any,
+        text: Any,
+        notice_type: str = "command_reply",
+        rich_content: Optional[NotificationContent] = None,
+        **kwargs: Any,
+    ) -> None:
         """
-        发送插件通知：保留纯文本，并附加统一 HTML 富文本。
+        发送插件通知：保留纯文本，并附带结构化内容与通知类型。
 
         :param title: 通知标题
         :param text: 通知正文（纯文本）
+        :param notice_type: 通知类型，供插件通知模板区分场景
+        :param rich_content: 可选结构化内容，省略时由纯文本逐行生成
         :param kwargs: 透传渠道、用户与消息类型（默认 Plugin）
         """
         message_type = kwargs.pop("mtype", MessageType.Plugin)
+        title_text = str(title or "")
+        text_text = str(text or "")
         self.post_message(
             mtype=message_type,
-            title=str(title or ""),
-            text=str(text or ""),
-            rich_message=_rich_notification(title, text),
-            rich_message_format="html",
+            title=title_text,
+            text=text_text,
+            rich_content=rich_content or _text_content(title_text, text_text),
+            notice_type=notice_type,
             **kwargs,
         )
 
@@ -2609,6 +2679,7 @@ class TgSignin(_PluginBase):
                 mtype=MessageType.Plugin,
                 title="【Telegram 登录】",
                 text=f"{account.display()} {action} 失败：{message}",
+                notice_type="login_notice",
             )
         except Exception as error:  # pylint: disable=broad-except
             logger.error("【TgSignin】登录失败通知发送出错：%s", error)
@@ -3263,6 +3334,7 @@ class TgSignin(_PluginBase):
                 mtype=MessageType.Plugin,
                 title="【Telegram 自动签到】",
                 text=text,
+                notice_type="signin_result",
             )
         except Exception as error:  # pylint: disable=broad-except
             logger.error("【TgSignin】发送签到通知出错：%s", error)
@@ -3374,7 +3446,8 @@ class TgSignin(_PluginBase):
             args = str(data.get("arg_str") or "").split()
             if len(args) > 2:
                 self._notify(channel=channel, source=source, userid=userid,
-                                  title="Telegram 签到", text=answer)
+                                  title="Telegram 签到", text=answer,
+                                  notice_type="command_reply")
                 return
             only_account = args[0] if args else None
             only_bot = args[1] if len(args) > 1 else None
@@ -3398,6 +3471,7 @@ class TgSignin(_PluginBase):
                 userid=userid,
                 title="【Telegram 自动签到】",
                 text=text,
+                notice_type="signin_result",
             )
             return
 
@@ -3414,6 +3488,7 @@ class TgSignin(_PluginBase):
                     userid=userid,
                     title="Telegram 群组列表",
                     text=f"用法：/tggroups <账号标识>；可用账号：{available}",
+                    notice_type="command_reply",
                 )
                 return
             try:
@@ -3431,6 +3506,7 @@ class TgSignin(_PluginBase):
                 userid=userid,
                 title="【Telegram 群组列表】",
                 text=text,
+                notice_type="command_reply",
             )
             return
 
@@ -3444,12 +3520,14 @@ class TgSignin(_PluginBase):
                     title="Telegram 登录",
                     text="用法：/tglogin <账号标识> <验证码> [两步验证密码]；"
                          "也可以先到插件详情页点「发送验证码」。",
+                    notice_type="command_reply",
                 )
                 return
             account = self._find_account(args[0])
             if account is None:
                 self._notify(channel=channel, source=source, userid=userid,
-                                  title="Telegram 登录", text=f"找不到账号 {args[0]}")
+                                  title="Telegram 登录", text=f"找不到账号 {args[0]}",
+                                  notice_type="command_reply")
                 return
             code = args[1]
             password = args[2] if len(args) > 2 else ""
@@ -3485,6 +3563,7 @@ class TgSignin(_PluginBase):
                 userid=userid,
                 title="Telegram 登录",
                 text=str(result.get("message") or ""),
+                notice_type="command_reply",
             )
             return
 
@@ -3508,6 +3587,7 @@ class TgSignin(_PluginBase):
                 userid=userid,
                 title="【Telegram 签到状态】",
                 text="\n".join(lines),
+                notice_type="status",
             )
 
     # ==================== 定时服务 ====================
