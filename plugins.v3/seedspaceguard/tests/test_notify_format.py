@@ -201,6 +201,8 @@ class TestBuildNotifyContent(unittest.TestCase):
 
     def test_notification_types_declare_sample(self):
         """通知类型声明纯静态并带结构化样本。"""
+        self.assertTrue(SeedSpaceGuard.plugin_icon)
+        self.assertTrue(SeedSpaceGuard.plugin_name)
         types = SeedSpaceGuard.get_notification_types()
         self.assertEqual([item.type for item in types], ["summary"])
         self.assertIsNotNone(types[0].sample)

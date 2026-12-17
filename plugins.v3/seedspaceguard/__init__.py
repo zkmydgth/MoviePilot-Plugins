@@ -154,6 +154,7 @@ class SeedSpaceGuard(_PluginBase):
                    "避免 H&R。支持种子级删除与仅文件两种模式，可限定目标下载器；"
                    "除保护后缀外所有文件均纳入清理，可指定「保护目录」永不清理；"
                    "可选联动删除种子与转移记录。")
+    plugin_icon = "seedspaceguard.png"
     plugin_version = VERSION
     plugin_author = "zkmydgth"
     plugin_config_prefix = "seedspaceguard_"
