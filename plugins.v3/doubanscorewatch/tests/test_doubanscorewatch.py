@@ -1244,6 +1244,8 @@ class DoubanScoreWatchTestCase(unittest.TestCase):
 
     def test_get_notification_types_declares_samples(self):
         """通知类型声明纯静态且样本完整。"""
+        self.assertTrue(self.plugin.plugin_icon)
+        self.assertTrue(self.plugin.plugin_name)
         types = self.plugin.get_notification_types()
         self.assertEqual([item.type for item in types], ["score_open", "score_change"])
         for item in types:

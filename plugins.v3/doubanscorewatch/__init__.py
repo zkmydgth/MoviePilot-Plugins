@@ -125,6 +125,8 @@ class DoubanScoreWatch(_PluginBase):
     plugin_name = "豆瓣开分通知"
     # 插件描述
     plugin_desc = "跟踪订阅资源的豆瓣评分，从无分变为有分时推送分数、评价人数与首次观测日期。"
+    # 插件图标
+    plugin_icon = "doubanscorewatch.png"
     # 插件版本
     plugin_version = VERSION
     # 插件作者
