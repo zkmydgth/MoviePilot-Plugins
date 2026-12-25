@@ -107,6 +107,11 @@ ORPHAN_QUIET_SCAN_INTERVAL_SECONDS: int = 20 * 3600
 # 已判定「仍有文件」的种子在该秒数内不复测；命中条件同时要求内容路径与
 # 保存目录未变，避免路径迁移后沿用旧结论。
 ORPHAN_ALIVE_CACHE_SECONDS: int = 24 * 3600
+# 空壳判定向上查找「可见祖先」的最大层数（v3.6.7）：目录被逐级整体删除时，
+# 保存目录的上一级可能也不在了（实测「系列/剧场版」两层同时消失），只查
+# 一层会把这类空壳误判成「路径不可见」而永久滞留。上限用于防御异常路径
+# 结构：超过该层数仍无结论即按不可见保守保留。
+ORPHAN_ANCESTOR_MAX_DEPTH: int = 4
 # 启用批量预取的候选数下限：候选很少时逐种子查询更简单，也避免无谓线程。
 ORPHAN_BATCH_MIN_CANDIDATES: int = 20
 # 批量预取的并发上限（仅无批量接口的下载器，如 qBittorrent）。
@@ -2770,8 +2775,10 @@ class SeedSpaceGuard(_PluginBase):
         只做三种**安全**的排除：
 
         - 内容路径是个仍存在的文件 → 单文件种子一定活着
-        - 内容路径、保存目录及其上一级都不可见 → 无从判定，按活着处理
-        - 保存目录的上一级可见 → 目录确实被删，放行做完整判定（v3.6.2）
+        - 内容路径、保存目录及其祖先链都不可见（或只剩空目录）→ 无从判定，
+          按活着处理
+        - 保存目录的可见祖先存在 → 目录确实被删，放行做完整判定
+          （v3.6.2 起查上一级；v3.6.7 起逐级向上找可见祖先）
 
         刻意不看「内容目录里有没有文件」：一个目录下可能同时存放多个种子，
         目录里还有兄弟种子的文件时，本种子自己的文件可能已经删光——这正是
@@ -2790,29 +2797,65 @@ class SeedSpaceGuard(_PluginBase):
             return False
         if os.path.isdir(base):
             return True
-        # v3.6.2：保存目录本身不存在、但它的上一级可见，说明挂载点正常、
+        # v3.6.2 起：保存目录本身不存在、但它的上一级可见，说明挂载点正常、
         # 只是该种子目录已被整体删除——这正是「找不到源文件」的典型形态，
         # 必须放行给完整判定；只有整条路径链都不可见（卷未挂载 / 路径映射
         # 不一致）才继续按「仍活着」保守保留。
+        # v3.6.7 起：逐级向上查找可见祖先，覆盖「系列 / 剧场版」两层同时
+        # 被整体删除的情况（只看一层会永远判成不可见）。
         return self._parent_visible(base)
 
     @staticmethod
     def _parent_visible(path: str) -> bool:
         """
-        判断路径的上一级目录是否可见。
+        判断路径是否存在「可见祖先目录」（v3.6.7 起逐级向上查找）。
 
         用于区分两种「路径不存在」：目录被整体删除（上一级仍在，说明挂载
         点正常）与路径映射 / 卷挂载不可见（整条链都不存在）。只有前者才
-        允许继续做空壳判定。
+        允许继续做空壳判定。逐级向上查找，最多 ``ORPHAN_ANCESTOR_MAX_DEPTH``
+        层；找到第一个存在的目录时还要过两道守卫：
+
+        - **不能是文件系统根**：卷未挂载时任何路径向上都会走到根，把根算作
+          可见祖先等于对所有不可见路径放行；
+        - **必须是非空目录**：未挂载的挂载点常表现为空目录（或已被删空的
+          父目录），不能当作「挂载正常」的证据（保守：宁可漏回收不可误删）。
 
         :param path: 待判断的目录路径
-        :return: 上一级存在且不是自身时返回 True；空串 / 根路径返回 False
+        :return: 存在可见且非空的祖先目录返回 True；空串 / 根路径 / 无证据返回 False
         """
         base = str(path or "").strip()
         if not base:
             return False
-        parent = os.path.dirname(os.path.normpath(base))
-        return bool(parent and parent != base and os.path.isdir(parent))
+        cur = os.path.normpath(base)
+        for _ in range(ORPHAN_ANCESTOR_MAX_DEPTH):
+            parent = os.path.dirname(cur)
+            if not parent or parent == cur:
+                return False
+            # 文件系统根（"/" 或 "C:\\"）不能当作可见证据
+            if parent == os.path.dirname(parent):
+                return False
+            if os.path.isdir(parent):
+                # 空目录可能是未挂载的挂载点或刚被删空的父目录 → 不算证据
+                return SeedSpaceGuard._dir_has_entries(parent)
+            cur = parent
+        return False
+
+    @staticmethod
+    def _dir_has_entries(path: str) -> bool:
+        """
+        判断目录下是否至少有一个条目。
+
+        只用于给「可见祖先」提供非空证据：空目录（尤其未挂载的挂载点）
+        不能证明挂载正常，一律按无证据处理。
+
+        :param path: 目录路径
+        :return: 至少存在一个条目返回 True；空目录 / 读取失败返回 False
+        """
+        try:
+            with os.scandir(path) as entries:
+                return next(entries, None) is not None
+        except OSError:
+            return False
 
     def _reap_orphan_seeds(self, dry_run: bool,
                            space_tight: bool = True) -> Dict[str, Any]:
@@ -3604,8 +3647,9 @@ class SeedSpaceGuard(_PluginBase):
         2. **自身文件复核**（关键加固，v3.0.5 起）：向下载器查该种子
            **自己的**文件清单（``_get_seed_files``），逐个 ``os.path.exists``。
            任一文件仍在 → 未删空。取不到清单时**退回**扫 ``cand["path"]``
-           目录的旧逻辑；内容路径也不可见时，只有保存目录可见才判空壳，
-           否则视为「路径映射/挂载不可见」而保留（保守：宁可漏回收不可误删）。
+           目录的旧逻辑；内容路径也不可见时，只有保存目录可见（v3.6.7 起
+           还包括存在可见且非空的祖先目录）才判空壳，否则视为「路径映射/
+           挂载不可见」而保留（保守：宁可漏回收不可误删）。
 
         为什么必须有第 2 级：``DownloadFiles`` 记录的是**首次下载时**的路径，
         而种子可能经历 qBittorrent → Transmission 做种转移、下载器清空重建、
@@ -3621,8 +3665,8 @@ class SeedSpaceGuard(_PluginBase):
         该种子便永远回收不掉——功能静默失效，且日志上毫无异常痕迹。
 
         **保守原则**：所有「判不了」与「看不见」的情况一律返回 False（保留
-        种子）——记录为空、路径为空、内容路径与保存目录都不可见、查询异常等，
-        宁可不删也不误删。
+        种子）——记录为空、路径为空、内容路径与保存目录及其祖先链都不可见、
+        查询异常等，宁可不删也不误删。
 
         :param hash_str: 下载 hash
         :param cand: 种子候选项（含 ``module`` / ``dl_dir`` / ``path``），可为 None
@@ -3686,6 +3730,7 @@ class SeedSpaceGuard(_PluginBase):
                 return True
             # v3.6.2：保存目录整体消失、但其上一级可见，说明不是「看不见」
             # 而是「确实被删」——否则这类空壳会因 dl_dir 不存在被永久保留。
+            # v3.6.7：逐级向上找可见祖先，覆盖多层目录同时消失的情况。
             if base and self._parent_visible(base):
                 return True
         # 完全没有任何可见证据：无从判定，保守保留种子

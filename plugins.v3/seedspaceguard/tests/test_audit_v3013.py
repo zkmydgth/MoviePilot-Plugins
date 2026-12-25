@@ -32,6 +32,7 @@ import shutil
 import tempfile
 import time
 import unittest
+import uuid
 from unittest import mock
 
 import tests  # noqa: F401  触发宿主桩路径注入
@@ -397,7 +398,12 @@ class TestInvisiblePathNotReaped(_Base):
         )
 
     def test_missing_content_and_save_dir_kept(self):
-        missing_root = os.path.join(self.base, "vol_gone", "unmounted")
+        # v3.6.7 起祖先链逐级向上查找：把「不可见」建模成顶层目录整体不存在
+        # （祖先链只剩下文件系统根），而不是「本机存在的基目录下少了两层」——
+        # 后者在新判定里会被视为「卷正常、目录被删」而放行。
+        missing_root = os.path.join(
+            os.sep, f"ssg-absent-vol-{uuid.uuid4().hex[:8]}", "unmounted"
+        )
         content = os.path.join(missing_root, "Gone")
         DownloadHistoryOper.add_seed(
             "H_INVISIBLE", [os.path.join(missing_root, "Gone", "a.mkv")]

@@ -26,9 +26,10 @@ TARGET = os.path.join(PLUGIN_DIR, "__init__.py")
 
 
 # ① 父目录可见性判断恒为 False（回退到旧行为：整链判断失效）
+#    锚点随 v3.6.7 的多层查找改写而更新（判定入口改为祖先链循环）
 PARENT_FALSE_OLD = (
-    "        parent = os.path.dirname(os.path.normpath(base))\n"
-    "        return bool(parent and parent != base and os.path.isdir(parent))\n"
+    "        cur = os.path.normpath(base)\n"
+    "        for _ in range(ORPHAN_ANCESTOR_MAX_DEPTH):\n"
 )
 PARENT_FALSE_NEW = (
     "        return False\n"

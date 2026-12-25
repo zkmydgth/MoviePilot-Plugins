@@ -27,6 +27,7 @@ import shutil
 import tempfile
 import time
 import unittest
+import uuid
 from unittest import mock
 
 import tests  # noqa: F401  触发宿主桩路径注入
@@ -178,6 +179,8 @@ class TestSaveDirVisibility(_Base):
         """保存目录不存在、上一级可见 → 值得做完整空壳判定。"""
         library_root = os.path.join(self.base, "影视剧收藏")
         os.makedirs(library_root)
+        # 父目录必须非空（v3.6.7 起空目录不算可见证据，见 test_v367）
+        os.makedirs(os.path.join(library_root, "另一部剧"))
         save_dir = os.path.join(library_root, "庆余年系列")
 
         plugin = self.make_plugin()
@@ -194,8 +197,10 @@ class TestSaveDirVisibility(_Base):
         )
 
     def test_chain_invisible_kept(self):
-        """整条路径链都不存在（卷未挂载）→ 仍按活着处理。"""
-        save_dir = os.path.join(self.base, "vol_gone", "庆余年系列")
+        """整条路径链都不存在（卷未挂载，祖先链只剩下文件系统根）→ 仍按活着处理。"""
+        save_dir = os.path.join(
+            os.sep, f"ssg-absent-vol-{uuid.uuid4().hex[:8]}", "庆余年系列"
+        )
         plugin = self.make_plugin()
         cand = {
             "hash": "H2",
@@ -212,6 +217,7 @@ class TestSaveDirVisibility(_Base):
     def test_existing_save_dir_still_allowed(self):
         """保存目录本身可见 → 行为不变（回归）。"""
         save_dir = os.path.join(self.dl, "Show.S01")
+        os.makedirs(save_dir, exist_ok=True)
         plugin = self.make_plugin()
         cand = {
             "hash": "H3",
@@ -233,6 +239,8 @@ class TestFullyRemovedFallback(_Base):
         """内容与保存目录都不存在、上一级可见 → 判已删空。"""
         library_root = os.path.join(self.base, "影视剧收藏")
         os.makedirs(library_root)
+        # 父目录必须非空（v3.6.7 起空目录不算可见证据，见 test_v367）
+        os.makedirs(os.path.join(library_root, "另一部剧"))
         save_dir = os.path.join(library_root, "庆余年系列")
         plugin = self.make_plugin()
         cand = {
@@ -247,7 +255,9 @@ class TestFullyRemovedFallback(_Base):
 
     def test_chain_invisible_returns_false(self):
         """整链不可见 → 保守返回 False。"""
-        save_dir = os.path.join(self.base, "vol_gone", "庆余年系列")
+        save_dir = os.path.join(
+            os.sep, f"ssg-absent-vol-{uuid.uuid4().hex[:8]}", "庆余年系列"
+        )
         plugin = self.make_plugin()
         cand = {
             "hash": "H5",
@@ -294,6 +304,8 @@ class TestReapVanishedSaveDir(_Base):
         """保存目录整体消失、上一级可见 → 回收种子，且不删文件。"""
         library_root = os.path.join(self.base, "影视剧收藏")
         os.makedirs(library_root)
+        # 父目录必须非空（v3.6.7 起空目录不算可见证据，见 test_v367）
+        os.makedirs(os.path.join(library_root, "另一部剧"))
         save_dir = os.path.join(library_root, "庆余年系列")
         server = self.install([
             _tr_item(save_dir, "庆余年.S01", "h1"),
@@ -309,7 +321,9 @@ class TestReapVanishedSaveDir(_Base):
 
     def test_chain_invisible_seed_kept(self):
         """整链不可见时不得回收（防止卷未挂载导致误删）。"""
-        save_dir = os.path.join(self.base, "vol_gone", "庆余年系列")
+        save_dir = os.path.join(
+            os.sep, f"ssg-absent-vol-{uuid.uuid4().hex[:8]}", "庆余年系列"
+        )
         server = self.install([
             _tr_item(save_dir, "庆余年.S01", "h2"),
         ])
