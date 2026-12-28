@@ -228,6 +228,66 @@ MUTATIONS = [
         '                "methods": ["GET"],\n',
         "tests/test_auth_exposure.py::TestAuthAndTokenExposure::test_all_routes_use_bear_auth",
     ),
+    (
+        "自动删除不判断天数",
+        "            if anchor is None or anchor > cutoff:\n                continue",
+        "            if anchor is None:\n                continue",
+        TEST_NODE.format("test_scored_entry_kept_within_auto_delete_days"),
+    ),
+    (
+        "自动删除设 0 仍生效",
+        "        if self._auto_delete_days <= 0:\n            return 0",
+        "        if False:\n            return 0",
+        TEST_NODE.format("test_auto_delete_zero_disables"),
+    ),
+    (
+        "自动删除不打归档标记",
+        "            entry[\"archived\"] = True",
+        "            entry[\"archived\"] = False",
+        TEST_NODE.format("test_scored_entry_archived_after_auto_delete_days"),
+    ),
+    (
+        "页面不过滤归档条目",
+        "        entries = [entry for entry in all_entries if not entry.get(\"archived\")]",
+        "        entries = list(all_entries)",
+        TEST_NODE.format("test_scored_entry_archived_after_auto_delete_days"),
+    ),
+    (
+        "归档条目仍参与检查",
+        "                if entry.get(\"status\") in (\"ignored\",) or entry.get(\"archived\"):",
+        "                if entry.get(\"status\") in (\"ignored\",):",
+        TEST_NODE.format("test_archived_entry_skipped_in_round"),
+    ),
+    (
+        "退订删除归档条目",
+        "            if entry.get(\"archived\"):\n"
+        "                # 已自动移出列表的条目保留数据，不随退订删除\n"
+        "                continue\n",
+        "            if False:\n"
+        "                continue\n",
+        TEST_NODE.format("test_archived_entry_kept_when_subscription_deleted"),
+    ),
+    (
+        "变动通知不带旧分",
+        "                self._queue_change_notice(state, entry, binding, previous=last_rating)",
+        "                self._queue_change_notice(state, entry, binding)",
+        TEST_NODE.format("test_change_notice_shows_previous_and_new_score"),
+    ),
+    (
+        "开分不记通知时间",
+        "                binding[\"last_notified_rating\"] = binding[\"rating\"]\n"
+        "                self._stamp_notice(binding)\n"
+        "                if not self._keep_tracking:",
+        "                binding[\"last_notified_rating\"] = binding[\"rating\"]\n"
+        "                if not self._keep_tracking:",
+        TEST_NODE.format("test_open_notice_stamps_scored_time"),
+    ),
+    (
+        "变动通知不重新计时",
+        "            for field in (\"last_notice_at\", \"scored_at\", \"first_seen\"):",
+        "            for field in (\"scored_at\", \"first_seen\"):",
+        TEST_NODE.format("test_change_notice_restarts_auto_delete_window"),
+    ),
 ]
 
 

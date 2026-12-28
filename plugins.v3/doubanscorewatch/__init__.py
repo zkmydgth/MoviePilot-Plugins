@@ -173,6 +173,7 @@ class DoubanScoreWatch(_PluginBase):
     _keep_tracking = False
     _change_delta = 0.5
     _track_days = 90
+    _auto_delete_days = 3
     _ai_enabled = False
     _ai_auto_accept = False
     _ai_max_calls = 10
@@ -202,6 +203,7 @@ class DoubanScoreWatch(_PluginBase):
         self._keep_tracking = bool(config.get("keep_tracking"))
         self._change_delta = self._to_float(config.get("change_delta"), 0.5, 0.1, 5.0)
         self._track_days = self._to_int(config.get("track_days"), 90, 1, 3650)
+        self._auto_delete_days = self._to_int(config.get("auto_delete_days"), 3, 0, 3650)
         self._ai_enabled = bool(config.get("ai_enabled"))
         self._ai_auto_accept = bool(config.get("ai_auto_accept"))
         self._ai_max_calls = self._to_int(config.get("ai_max_calls"), 10, 1, 50)
@@ -248,12 +250,12 @@ class DoubanScoreWatch(_PluginBase):
             links=[NotificationLink("豆瓣链接", "https://movie.douban.com/subject/1000001/")],
         )
         change_content = NotificationContent(
-            title="【豆瓣评分变动】示例剧集 8.3 分",
-            blocks=[NotificationBlock(text="豆瓣评分发生变化：")],
+            title="【豆瓣评分变动】示例剧集 7.9 → 8.3 分",
+            blocks=[NotificationBlock(text="豆瓣评分发生变化：7.9 → 8.3 分（+0.4）")],
             fields=[
                 NotificationField("媒体", "示例剧集（2026，电视剧）", full_width=True),
                 NotificationField("豆瓣条目", "示例剧集（2026）"),
-                NotificationField("豆瓣评分", "8.3 分（1500 人评价）"),
+                NotificationField("豆瓣评分", "7.9 → 8.3 分（1500 人评价）"),
                 NotificationField(
                     "首次观测",
                     "2026-01-01（插件首次读到有效评分的日期，非豆瓣官方开分日）",
@@ -279,8 +281,9 @@ class DoubanScoreWatch(_PluginBase):
                 name="评分变动",
                 description="已开分资源的豆瓣评分变动超过阈值时发送。",
                 sample=PluginNotificationSample(
-                    title="【豆瓣评分变动】示例剧集 8.3 分",
-                    text="豆瓣评分发生变化：\n" + sample_text.replace("8.1 分（1200 人评价）", "8.3 分（1500 人评价）"),
+                    title="【豆瓣评分变动】示例剧集 7.9 → 8.3 分",
+                    text="豆瓣评分发生变化：7.9 → 8.3 分（+0.4）\n"
+                    + sample_text.replace("豆瓣评分：8.1 分（1200 人评价）", "豆瓣评分：7.9 → 8.3 分（1500 人评价）"),
                     content=change_content,
                 ),
             ),
@@ -522,6 +525,23 @@ class DoubanScoreWatch(_PluginBase):
                                     }
                                 ],
                             },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "auto_delete_days",
+                                            "label": "已开分自动删除天数",
+                                            "type": "number",
+                                            "hint": "已开分满 N 天后自动从列表移除，只删条目、数据保留；"
+                                                    "期间有评分变动通知则重新计时；0 表示不自动删除",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
                         ],
                     },
                     {
@@ -700,6 +720,7 @@ class DoubanScoreWatch(_PluginBase):
             "window_end": "23:00",
             "rounds_per_day": 1,
             "track_days": 90,
+            "auto_delete_days": 3,
             "change_delta": 0.5,
             "quiet_start": "",
             "quiet_end": "",
@@ -720,7 +741,9 @@ class DoubanScoreWatch(_PluginBase):
                     "props": {"type": "info", "text": "插件未启用，请先在设置中启用并保存配置。"},
                 }
             ]
-        entries = list((self._state.get("entries") or {}).values())
+        all_entries = list((self._state.get("entries") or {}).values())
+        # 自动移出列表的已开分条目不再展示，也不计入状态统计
+        entries = [entry for entry in all_entries if not entry.get("archived")]
         counts = {"pending": 0, "scored": 0, "unmatched": 0, "ignored": 0}
         for entry in entries:
             status = str(entry.get("status") or "pending")
@@ -1111,6 +1134,13 @@ class DoubanScoreWatch(_PluginBase):
         zero_rounds = int(state.get("zero_match_rounds") or 0)
         if zero_rounds >= 2:
             lines.append(f"已连续 {zero_rounds} 轮没有任何新匹配，请检查豆瓣接口或手动绑定")
+        archived_count = sum(
+            1
+            for item in (state.get("entries") or {}).values()
+            if isinstance(item, dict) and item.get("archived")
+        )
+        if archived_count:
+            lines.append(f"已自动移出列表的已开分记录：{archived_count} 条（数据保留）")
         return "\n".join(lines)
 
     # ------------------------------------------------------------------
@@ -1195,6 +1225,8 @@ class DoubanScoreWatch(_PluginBase):
             synced, removed = self._sync_subscriptions(entries)
             # 订阅同步后条目才存在，此时再应用一次配置里的手动绑定
             self._apply_manual_bindings()
+            # 已开分超过自动删除天数的条目移出列表，数据仍保留在状态里
+            archived = self._archive_scored_entries(state, now)
             ai_budget = [self._ai_max_calls]
             matched = 0
             checked = 0
@@ -1204,7 +1236,7 @@ class DoubanScoreWatch(_PluginBase):
                 if self._should_stop():
                     aborted = True
                     break
-                if entry.get("status") in ("ignored",):
+                if entry.get("status") in ("ignored",) or entry.get("archived"):
                     continue
                 try:
                     if not entry.get("bindings"):
@@ -1245,6 +1277,8 @@ class DoubanScoreWatch(_PluginBase):
                 f"同步 {synced} 条订阅，删除 {removed} 条已退订，"
                 f"匹配 {matched} 条，检查 {checked} 条，开分 {opened} 条"
             )
+            if archived:
+                summary = f"{summary}，自动移出已开分 {archived} 条"
             if aborted:
                 summary = f"{summary}（豆瓣连续失败，提前结束）"
             state["last_result"] = summary
@@ -1329,6 +1363,9 @@ class DoubanScoreWatch(_PluginBase):
             entry = entries[key]
             if self._is_subscription_completed(entry):
                 entry["sub_completed"] = True
+                continue
+            if entry.get("archived"):
+                # 已自动移出列表的条目保留数据，不随退订删除
                 continue
             entries.pop(key, None)
             removed += 1
@@ -1795,6 +1832,7 @@ class DoubanScoreWatch(_PluginBase):
                 self._queue_open_notice(state, entry, binding)
                 binding["notified"] = True
                 binding["last_notified_rating"] = binding["rating"]
+                self._stamp_notice(binding)
                 if not self._keep_tracking:
                     binding["closed"] = True
                 continue
@@ -1807,7 +1845,8 @@ class DoubanScoreWatch(_PluginBase):
                 history.append({"date": today, "rating": binding["rating"], "votes": binding["votes"]})
                 binding["history"] = history[-self._HISTORY_KEEP:]
                 binding["last_notified_rating"] = binding["rating"]
-                self._queue_change_notice(state, entry, binding)
+                self._queue_change_notice(state, entry, binding, previous=last_rating)
+                self._stamp_notice(binding)
         if all_scored and examined:
             entry["status"] = "scored"
 
@@ -1822,6 +1861,7 @@ class DoubanScoreWatch(_PluginBase):
         binding["notified"] = True
         binding["last_notified_rating"] = binding["rating"]
         binding["history"] = [{"date": today, "rating": binding["rating"], "votes": binding["votes"]}]
+        self._stamp_notice(binding)
         if not self._keep_tracking:
             binding["closed"] = True
 
@@ -1835,6 +1875,77 @@ class DoubanScoreWatch(_PluginBase):
         except ValueError:
             return False
         return (date.today() - start).days > self._track_days
+
+    @staticmethod
+    def _stamp_notice(binding: Dict[str, Any]) -> None:
+        """
+        记录绑定的开分时间与最近一次评分通知时间。
+
+        :param binding: 豆瓣绑定
+        """
+        moment = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        if not binding.get("scored_at"):
+            binding["scored_at"] = moment
+        binding["last_notice_at"] = moment
+
+    @staticmethod
+    def _scored_anchor(entry: Dict[str, Any]) -> Optional[datetime]:
+        """
+        计算已开分条目的自动删除计时起点。
+
+        取各绑定里「最近一次通知时间 / 开分时间 / 首次观测日期 / 评分历史」
+        中最晚的一个；全部缺失时返回 None，不参与自动删除。
+
+        :param entry: 追踪条目
+        :return: 计时起点；无法判断时为 None
+        """
+        latest: Optional[datetime] = None
+        for binding in entry.get("bindings") or []:
+            if not isinstance(binding, dict):
+                continue
+            moments: List[datetime] = []
+            for field in ("last_notice_at", "scored_at", "first_seen"):
+                moment = DoubanScoreWatch._parse_timestamp(binding.get(field))
+                if moment:
+                    moments.append(moment)
+            for item in binding.get("history") or []:
+                if isinstance(item, dict):
+                    moment = DoubanScoreWatch._parse_timestamp(item.get("date"))
+                    if moment:
+                        moments.append(moment)
+            if moments:
+                binding_latest = max(moments)
+                if latest is None or binding_latest > latest:
+                    latest = binding_latest
+        return latest
+
+    def _archive_scored_entries(self, state: Dict[str, Any], now: datetime) -> int:
+        """
+        把超过自动删除天数的已开分条目移出列表（只打归档标记，数据保留）。
+
+        :param state: 插件状态字典
+        :param now: 当前时间
+        :return: 本次新归档的条目数量
+        """
+        if self._auto_delete_days <= 0:
+            return 0
+        cutoff = now - timedelta(days=self._auto_delete_days)
+        archived = 0
+        for entry in (state.get("entries") or {}).values():
+            if not isinstance(entry, dict) or entry.get("archived"):
+                continue
+            if entry.get("status") != "scored":
+                continue
+            anchor = self._scored_anchor(entry)
+            if anchor is None or anchor > cutoff:
+                continue
+            entry["archived"] = True
+            entry["archived_at"] = now.strftime("%Y-%m-%d %H:%M:%S")
+            entry["archived_reason"] = "auto_delete"
+            archived += 1
+        if archived:
+            logger.info(f"【豆瓣开分】自动移出 {archived} 条已开分条目（数据保留）")
+        return archived
 
     def _bind(
         self,
@@ -2005,11 +2116,17 @@ class DoubanScoreWatch(_PluginBase):
             state, title, text, notice_type=NOTICE_TYPE_OPEN, content=content
         )
 
-    def _queue_change_notice(self, state: Dict[str, Any], entry: Dict[str, Any], binding: Dict[str, Any]) -> None:
-        """把评分变化通知放入待发送队列。"""
-        title = f"【豆瓣评分变动】{entry.get('title')} {binding.get('rating')} 分"
-        text = self._notice_text(entry, binding, change=True)
-        content = self._notice_content(title, entry, binding, change=True)
+    def _queue_change_notice(
+        self,
+        state: Dict[str, Any],
+        entry: Dict[str, Any],
+        binding: Dict[str, Any],
+        previous: Optional[float] = None,
+    ) -> None:
+        """把评分变化通知放入待发送队列，标题与正文带上变化前后的分数。"""
+        title = f"【豆瓣评分变动】{entry.get('title')} {self._change_rating_text(binding, previous)}"
+        text = self._notice_text(entry, binding, change=True, previous=previous)
+        content = self._notice_content(title, entry, binding, change=True, previous=previous)
         self._enqueue(
             state, title, text, notice_type=NOTICE_TYPE_CHANGE, content=content
         )
@@ -2112,20 +2229,31 @@ class DoubanScoreWatch(_PluginBase):
             return True
         return now >= planned
 
-    def _notice_text(self, entry: Dict[str, Any], binding: Dict[str, Any], change: bool) -> str:
-        """生成通知正文。"""
+    def _notice_text(
+        self,
+        entry: Dict[str, Any],
+        binding: Dict[str, Any],
+        change: bool,
+        previous: Optional[float] = None,
+    ) -> str:
+        """生成通知正文；评分变动时展示变化前后的分数。"""
         seasons = "、".join(f"S{item}" for item in entry.get("seasons") or []) or "未知"
+        rating_text = self._change_rating_text(binding, previous) if change else f"{binding.get('rating')} 分"
         lines = [
             f"媒体：{entry.get('title')}（{entry.get('year') or '年份未知'}，{entry.get('type')}）",
             f"豆瓣条目：{binding.get('title') or binding.get('douban_id')}"
             + (f"（{binding.get('year')}）" if binding.get("year") else ""),
-            f"豆瓣评分：{binding.get('rating')} 分（{binding.get('votes')} 人评价）",
+            f"豆瓣评分：{rating_text}（{binding.get('votes')} 人评价）",
             f"首次观测：{binding.get('first_seen') or '未知'}（插件首次读到有效评分的日期，非豆瓣官方开分日）",
             f"关联订阅季：{seasons}",
             f"豆瓣链接：{self._DOUBAN_URL.format(binding.get('douban_id'))}",
         ]
         if change:
-            lines.insert(0, "豆瓣评分发生变化：")
+            detail = f"豆瓣评分发生变化：{rating_text}"
+            delta = self._delta_text(previous, binding.get("rating"))
+            if previous is not None and delta:
+                detail = f"{detail}（{delta}）"
+            lines.insert(0, detail)
         return "\n".join(lines)
 
     def _notice_content(
@@ -2134,6 +2262,7 @@ class DoubanScoreWatch(_PluginBase):
         entry: Dict[str, Any],
         binding: Dict[str, Any],
         change: bool,
+        previous: Optional[float] = None,
     ) -> NotificationContent:
         """
         生成通知的结构化内容，字段与纯文本正文一一对应。
@@ -2142,13 +2271,21 @@ class DoubanScoreWatch(_PluginBase):
         :param entry: 追踪条目
         :param binding: 豆瓣绑定
         :param change: 是否为评分变动通知
+        :param previous: 变动前的评分；缺省时只显示当前评分
         :return: 结构化通知内容
         """
         seasons = "、".join(f"S{item}" for item in entry.get("seasons") or []) or "未知"
         douban_title = str(binding.get("title") or binding.get("douban_id"))
         if binding.get("year"):
             douban_title = f"{douban_title}（{binding.get('year')}）"
-        blocks = [NotificationBlock(text="豆瓣评分发生变化：")] if change else []
+        rating_text = self._change_rating_text(binding, previous) if change else f"{binding.get('rating')} 分"
+        blocks: List[NotificationBlock] = []
+        if change:
+            head = f"豆瓣评分发生变化：{rating_text}"
+            delta = self._delta_text(previous, binding.get("rating"))
+            if previous is not None and delta:
+                head = f"{head}（{delta}）"
+            blocks = [NotificationBlock(text=head)]
         return NotificationContent(
             title=title,
             blocks=blocks,
@@ -2161,7 +2298,7 @@ class DoubanScoreWatch(_PluginBase):
                 NotificationField("豆瓣条目", douban_title),
                 NotificationField(
                     "豆瓣评分",
-                    f"{binding.get('rating')} 分（{binding.get('votes')} 人评价）",
+                    f"{rating_text}（{binding.get('votes')} 人评价）",
                 ),
                 NotificationField(
                     "首次观测",
@@ -2177,6 +2314,38 @@ class DoubanScoreWatch(_PluginBase):
                 )
             ],
         )
+
+    def _change_rating_text(self, binding: Dict[str, Any], previous: Optional[float]) -> str:
+        """
+        生成评分变动通知里的分数文本。
+
+        :param binding: 豆瓣绑定
+        :param previous: 变动前的评分；None 时只显示当前评分
+        :return: 如「7.9 → 8.3 分」；无变动前评分时为「8.3 分」
+        """
+        current = self._score_text(binding.get("rating"))
+        if previous is None:
+            return f"{current} 分"
+        return f"{self._score_text(previous)} → {current} 分"
+
+    @staticmethod
+    def _score_text(value: Any) -> str:
+        """把评分格式化为一位小数的文本。"""
+        try:
+            return f"{float(value):.1f}"
+        except (TypeError, ValueError):
+            return str(value or "")
+
+    @staticmethod
+    def _delta_text(previous: Any, current: Any) -> str:
+        """生成带正负号的评分变化幅度文本。"""
+        if previous is None:
+            return ""
+        try:
+            delta = float(current) - float(previous)
+        except (TypeError, ValueError):
+            return ""
+        return f"{delta:+.1f}"
 
     def _in_quiet(self, now: datetime) -> bool:
         """判断当前是否处于静默时段；只填一侧时，另一侧按 00:00 / 23:59 处理。"""
@@ -2297,7 +2466,7 @@ class DoubanScoreWatch(_PluginBase):
             desired.setdefault(key, set()).add(douban_id)
         for key, douban_ids in desired.items():
             entry = entries.get(key)
-            if not entry:
+            if not entry or entry.get("archived"):
                 continue
             for douban_id in sorted(douban_ids):
                 self._bind(
@@ -2308,6 +2477,8 @@ class DoubanScoreWatch(_PluginBase):
                 )
         for key, entry in entries.items():
             wanted = desired.get(key) or set()
+            if entry.get("archived"):
+                continue
             bindings = entry.get("bindings") or []
             kept = [
                 binding

@@ -10,8 +10,9 @@
   E. 人工干预：手动绑定、忽略/恢复生效
 """
 
+import json
 import unittest
-from datetime import datetime
+from datetime import date, datetime
 from types import SimpleNamespace
 
 import tests  # noqa: F401  触发宿主桩路径注入
@@ -1427,6 +1428,186 @@ class DoubanScoreWatchTestCase(unittest.TestCase):
             module.DoubanScoreClient = original
         self.assertTrue(result["success"])
         self.assertTrue(entry["bindings"][0]["baseline_pending"])
+
+    # F. 自动删除已开分条目与评分变动通知
+    def test_auto_delete_defaults_to_three_days(self):
+        """未配置时默认开分后 3 天自动删除，表单默认值一致。"""
+        plugin = DoubanScoreWatch()
+        plugin.init_plugin({"enabled": True})
+        self.assertEqual(plugin._auto_delete_days, 3)
+        _form, defaults = plugin.get_form()
+        self.assertEqual(defaults["auto_delete_days"], 3)
+
+    def test_auto_delete_zero_disables(self):
+        """自动删除天数设 0 时不移出任何条目。"""
+        self.plugin._auto_delete_days = 0
+        entry = self._entry(
+            status="scored",
+            bindings=[self._binding(first_seen="2020-01-01", notified=True, closed=True, rating=7.9)],
+        )
+        state = {"entries": {entry["key"]: entry}, "pending_notices": []}
+        removed = self.plugin._archive_scored_entries(state, datetime(2026, 10, 30, 21, 0))
+        self.assertEqual(removed, 0)
+        self.assertNotIn("archived", entry)
+
+    def test_scored_entry_archived_after_auto_delete_days(self):
+        """已开分超过 3 天：从列表隐藏，数据保留在条目里。"""
+        entry = self._entry(
+            status="scored",
+            bindings=[self._binding(first_seen="2026-10-26", notified=True, closed=True, rating=7.9, votes=100)],
+        )
+        state = {"entries": {entry["key"]: entry}, "pending_notices": []}
+        self.plugin._state = state
+        removed = self.plugin._archive_scored_entries(state, datetime(2026, 10, 30, 21, 0))
+        self.assertEqual(removed, 1)
+        self.assertTrue(entry["archived"])
+        self.assertEqual(entry["archived_reason"], "auto_delete")
+        self.assertEqual(entry["bindings"][0]["rating"], 7.9)
+        self.assertIn(entry["key"], state["entries"])
+        page_text = json.dumps(self.plugin.get_page(), ensure_ascii=False)
+        self.assertNotIn("凡人修仙传", page_text)
+        self.assertIn("已自动移出列表的已开分记录：1 条（数据保留）", self.plugin._summary_text())
+
+    def test_scored_entry_kept_within_auto_delete_days(self):
+        """未满 3 天的已开分条目留在列表里。"""
+        entry = self._entry(
+            status="scored",
+            bindings=[self._binding(first_seen="2026-10-28", notified=True, closed=True)],
+        )
+        state = {"entries": {entry["key"]: entry}, "pending_notices": []}
+        removed = self.plugin._archive_scored_entries(state, datetime(2026, 10, 30, 21, 0))
+        self.assertEqual(removed, 0)
+        self.assertFalse(entry.get("archived"))
+
+    def test_change_notice_restarts_auto_delete_window(self):
+        """评分变动通知后重新计时：开分很早但最近刚变动的不移出。"""
+        binding = self._binding(
+            first_seen="2026-10-01",
+            scored_at="2026-10-01 21:00:00",
+            last_notice_at="2026-10-29 21:00:00",
+            notified=True,
+        )
+        entry = self._entry(status="scored", bindings=[binding])
+        state = {"entries": {entry["key"]: entry}, "pending_notices": []}
+        removed = self.plugin._archive_scored_entries(state, datetime(2026, 10, 30, 21, 0))
+        self.assertEqual(removed, 0)
+        self.assertFalse(entry.get("archived"))
+
+    def test_pending_entry_not_archived(self):
+        """待开分条目即使很老也不自动移出。"""
+        entry = self._entry(status="pending", bindings=[self._binding(first_seen="2020-01-01")])
+        state = {"entries": {entry["key"]: entry}, "pending_notices": []}
+        removed = self.plugin._archive_scored_entries(state, datetime(2026, 10, 30, 21, 0))
+        self.assertEqual(removed, 0)
+
+    def test_archived_entry_kept_when_subscription_deleted(self):
+        """已自动移出的条目在订阅删除后仍保留数据，不计入已退订删除。"""
+        entry = self._sync_entry(status="scored", archived=True, archived_at="2026-10-30 21:00:00")
+        entries = {entry["key"]: entry}
+        self.plugin._load_subscriptions = lambda: []
+        self.plugin._completion_finished_at = lambda item: None
+        synced, removed = self.plugin._sync_subscriptions(entries)
+        self.assertEqual((synced, removed), (0, 0))
+        self.assertIn(entry["key"], entries)
+
+    def test_archived_entry_skipped_in_round(self):
+        """已移出列表的条目不参与后续检查，不请求豆瓣。"""
+        import doubanscorewatch as module
+
+        entry = self._entry(
+            status="scored",
+            archived=True,
+            bindings=[self._binding(rating=7.9, votes=100, notified=True)],
+        )
+        state = {"entries": {entry["key"]: entry}, "pending_notices": []}
+        self.plugin._load_subscriptions = lambda: [self._fake_sub(media_id="12345", season=1)]
+        calls = []
+
+        class CountingClient:
+            """记录详情请求次数的客户端替身。"""
+
+            def __init__(self, cookie=""):
+                """初始化计数。"""
+                del cookie
+                self.consecutive_failures = 0
+
+            def detail(self, douban_id, media_type):
+                """记录调用并返回评分。"""
+                calls.append((douban_id, media_type))
+                return {"title": "凡人修仙传", "rating": 7.9, "votes": 100}
+
+        original = (module.DoubanScoreClient, module.time.sleep)
+        module.DoubanScoreClient = CountingClient
+        module.time.sleep = lambda *_: None
+        try:
+            self.plugin._run_round(state, now=datetime(2026, 10, 30, 21, 0), scheduled=False)
+        finally:
+            module.DoubanScoreClient, module.time.sleep = original
+        self.assertEqual(calls, [])
+
+    def test_round_archives_expired_scored_entry(self):
+        """一轮检查把超过自动删除天数的已开分条目移出列表并写进摘要。"""
+        import doubanscorewatch as module
+
+        entry = self._entry(
+            status="scored",
+            bindings=[self._binding(first_seen="2026-10-01", notified=True, closed=True, rating=7.9)],
+        )
+        state = {"entries": {entry["key"]: entry}, "pending_notices": []}
+        self.plugin._load_subscriptions = lambda: [self._fake_sub(media_id="12345", season=1)]
+
+        class SilentClient:
+            """不会真正请求豆瓣的客户端替身。"""
+
+            def __init__(self, cookie=""):
+                """忽略 Cookie。"""
+                del cookie
+                self.consecutive_failures = 0
+
+        original = module.DoubanScoreClient
+        module.DoubanScoreClient = SilentClient
+        try:
+            summary = self.plugin._run_round(state, now=datetime(2026, 10, 30, 21, 0), scheduled=False)
+        finally:
+            module.DoubanScoreClient = original
+        self.assertIn("自动移出已开分 1 条", summary)
+        self.assertTrue(entry.get("archived"))
+
+    def test_open_notice_stamps_scored_time(self):
+        """开分通知后记录开分与最近一次通知时间。"""
+        entry = self._entry(bindings=[self._binding()])
+        state = {"entries": {entry["key"]: entry}, "pending_notices": []}
+        client = FakeClient({"title": "风起天南", "rating": 7.9, "votes": 100})
+        self.plugin._check_entry(entry, client, state)
+        binding = entry["bindings"][0]
+        self.assertTrue(binding.get("scored_at"))
+        self.assertEqual(binding["scored_at"], binding["last_notice_at"])
+
+    def test_change_notice_shows_previous_and_new_score(self):
+        """评分变动通知在标题、纯文本与结构化字段里都显示变化前后的分数。"""
+        self.plugin._keep_tracking = True
+        self.plugin._change_delta = 0.1
+        binding = self._binding(
+            first_seen=date.today().isoformat(),
+            notified=True,
+            last_notified_rating=7.9,
+            rating=7.9,
+            votes=100,
+        )
+        entry = self._entry(status="scored", bindings=[binding])
+        state = {"entries": {entry["key"]: entry}, "pending_notices": []}
+        client = FakeClient({"title": "风起天南", "rating": 8.3, "votes": 1500})
+        self.plugin._check_entry(entry, client, state)
+        notice = state["pending_notices"][0]
+        self.assertEqual(notice["notice_type"], "score_change")
+        self.assertIn("7.9 → 8.3 分", notice["title"])
+        self.assertIn("豆瓣评分发生变化：7.9 → 8.3 分（+0.4）", notice["text"])
+        self.assertIn("豆瓣评分：7.9 → 8.3 分（1500 人评价）", notice["text"])
+        fields = {item["label"]: item["value"] for item in notice["content"]["fields"]}
+        self.assertEqual(fields["豆瓣评分"], "7.9 → 8.3 分（1500 人评价）")
+        blocks = [item.get("text") for item in notice["content"]["blocks"]]
+        self.assertIn("豆瓣评分发生变化：7.9 → 8.3 分（+0.4）", blocks)
+        self.assertTrue(binding.get("last_notice_at"))
 
     def _sync_entry(self, **overrides):
         """构造同步用例的追踪条目。"""
