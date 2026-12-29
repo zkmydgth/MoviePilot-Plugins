@@ -253,10 +253,32 @@ MUTATIONS = [
         TEST_NODE.format("test_scored_entry_archived_after_auto_delete_days"),
     ),
     (
-        "归档条目仍参与检查",
-        "                if entry.get(\"status\") in (\"ignored\",) or entry.get(\"archived\"):",
+        "归档条目跳过检查",
         "                if entry.get(\"status\") in (\"ignored\",):",
-        TEST_NODE.format("test_archived_entry_skipped_in_round"),
+        "                if entry.get(\"status\") in (\"ignored\",) or entry.get(\"archived\"):",
+        TEST_NODE.format("test_archived_entry_still_checked_in_round"),
+    ),
+    (
+        "变动通知不恢复显示",
+        "                if self._unarchive_entry(entry):",
+        "                if False:",
+        TEST_NODE.format("test_archived_entry_change_restores_and_rearchives"),
+    ),
+    (
+        "预开分重复刷新通知时间",
+        "        if not already:\n"
+        "            binding[\"history\"] = [{\"date\": today, \"rating\": binding[\"rating\"], \"votes\": binding[\"votes\"]}]\n"
+        "            self._stamp_notice(binding)\n",
+        "        if True:\n"
+        "            binding[\"history\"] = [{\"date\": today, \"rating\": binding[\"rating\"], \"votes\": binding[\"votes\"]}]\n"
+        "            self._stamp_notice(binding)\n",
+        TEST_NODE.format("test_pre_scored_binding_not_restamped_on_recheck"),
+    ),
+    (
+        "预开分不补首次观测日期",
+        "        if not binding.get(\"first_seen\"):\n            binding[\"first_seen\"] = today",
+        "        if False:\n            binding[\"first_seen\"] = today",
+        TEST_NODE.format("test_pre_scored_binding_not_restamped_on_recheck"),
     ),
     (
         "退订删除归档条目",

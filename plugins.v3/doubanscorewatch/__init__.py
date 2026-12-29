@@ -536,7 +536,8 @@ class DoubanScoreWatch(_PluginBase):
                                             "label": "已开分自动删除天数",
                                             "type": "number",
                                             "hint": "已开分满 N 天后自动从列表移除，只删条目、数据保留；"
-                                                    "期间有评分变动通知则重新计时；0 表示不自动删除",
+                                                    "移出后在评分变化监控期内仍会查分，评分变化照常通知并重新展示，"
+                                                    "之后重新计时；0 表示不自动删除",
                                             "persistent-hint": True,
                                         },
                                     }
@@ -1236,10 +1237,13 @@ class DoubanScoreWatch(_PluginBase):
                 if self._should_stop():
                     aborted = True
                     break
-                if entry.get("status") in ("ignored",) or entry.get("archived"):
+                # 已移出列表的条目仍在监控期内继续查分，评分变化会通知并重新展示
+                if entry.get("status") in ("ignored",):
                     continue
                 try:
                     if not entry.get("bindings"):
+                        if entry.get("archived"):
+                            continue
                         # 匹配失败过的条目按退避间隔重试，避免每轮都打豆瓣
                         if not self._match_due(entry, now):
                             continue
@@ -1847,6 +1851,8 @@ class DoubanScoreWatch(_PluginBase):
                 binding["last_notified_rating"] = binding["rating"]
                 self._queue_change_notice(state, entry, binding, previous=last_rating)
                 self._stamp_notice(binding)
+                if self._unarchive_entry(entry):
+                    logger.info(f"【豆瓣开分】{entry.get('title')} 评分变化，已移出列表的条目重新展示")
         if all_scored and examined:
             entry["status"] = "scored"
 
@@ -1854,14 +1860,21 @@ class DoubanScoreWatch(_PluginBase):
         """
         把绑定登记为「订阅前就已开分」，避免补发开分通知。
 
+        幂等：已登记过的绑定只补写缺失的首次观测日期，不再刷新通知时间与评分历史；
+        否则每轮检查都会把自动移出计时起点重置成当前时间，已开分条目永远不到期。
+
         :param binding: 豆瓣绑定
         :param today: 当天日期文本
         """
+        already = bool(binding.get("pre_scored"))
         binding["pre_scored"] = True
         binding["notified"] = True
         binding["last_notified_rating"] = binding["rating"]
-        binding["history"] = [{"date": today, "rating": binding["rating"], "votes": binding["votes"]}]
-        self._stamp_notice(binding)
+        if not binding.get("first_seen"):
+            binding["first_seen"] = today
+        if not already:
+            binding["history"] = [{"date": today, "rating": binding["rating"], "votes": binding["votes"]}]
+            self._stamp_notice(binding)
         if not self._keep_tracking:
             binding["closed"] = True
 
@@ -1887,6 +1900,20 @@ class DoubanScoreWatch(_PluginBase):
         if not binding.get("scored_at"):
             binding["scored_at"] = moment
         binding["last_notice_at"] = moment
+
+    @staticmethod
+    def _unarchive_entry(entry: Dict[str, Any]) -> bool:
+        """
+        把已自动移出列表的条目重新放回列表（评分变化后重新展示）。
+
+        :param entry: 追踪条目
+        :return: 本次是否确实从归档状态恢复
+        """
+        if not entry.get("archived"):
+            return False
+        for field in ("archived", "archived_at", "archived_reason"):
+            entry.pop(field, None)
+        return True
 
     @staticmethod
     def _scored_anchor(entry: Dict[str, Any]) -> Optional[datetime]:
