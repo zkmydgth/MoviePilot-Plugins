@@ -1,6 +1,7 @@
 import glob
 import hashlib
 import json
+import ntpath
 import os
 import posixpath
 import re
@@ -340,12 +341,29 @@ class ConfigBackup(_PluginBase):
         text = str(value or "").strip()
         if not text:
             return default
+        # Windows 本机部署：允许盘符绝对路径（如 D:\Backup\MoviePilot），拒绝盘符根目录
+        win = self.__normalize_windows_path(text)
+        if win is not None:
+            if win is False:
+                self._config_warnings.append(f"{label}非法：{text}，已回退 {default}")
+                return default
+            return win
         normalized = posixpath.normpath(text)
         forbidden = ("/", "/proc", "/sys", "/dev", "/run")
         if not normalized.startswith("/") or normalized in forbidden \
                 or normalized.startswith(("/proc/", "/sys/", "/dev/", "/run/")):
             self._config_warnings.append(f"{label}非法：{text}，已回退 {default}")
             return default
+        return normalized
+
+    @staticmethod
+    def __normalize_windows_path(text: str):
+        """盘符绝对路径返回规范化路径；盘符根目录返回 False；非 Windows 盘符路径返回 None。"""
+        if not re.match(r"^[A-Za-z]:[\\/]", text):
+            return None
+        normalized = ntpath.normpath(text)
+        if ntpath.dirname(normalized) == normalized:
+            return False
         return normalized
 
     def __sanitize_extra_paths(self, value: Any) -> str:
@@ -362,12 +380,19 @@ class ConfigBackup(_PluginBase):
                 continue
             path_part, sep, exclude_part = raw.partition("|")
             path_text = path_part.strip()
-            normalized = posixpath.normpath(path_text)
-            forbidden = ("/", "/proc", "/sys", "/dev", "/run")
-            if not normalized.startswith("/") or normalized in forbidden \
-                    or normalized.startswith(("/proc/", "/sys/", "/dev/", "/run/")):
+            win = self.__normalize_windows_path(path_text)
+            if win is False:
                 self._config_warnings.append(f"附加路径非法，已忽略：{path_text}")
                 continue
+            if win is not None:
+                normalized = win
+            else:
+                normalized = posixpath.normpath(path_text)
+                forbidden = ("/", "/proc", "/sys", "/dev", "/run")
+                if not normalized.startswith("/") or normalized in forbidden \
+                        or normalized.startswith(("/proc/", "/sys/", "/dev/", "/run/")):
+                    self._config_warnings.append(f"附加路径非法，已忽略：{path_text}")
+                    continue
             lines.append(f"{normalized}{sep}{exclude_part}" if sep else normalized)
         return "\n".join(lines)
 
